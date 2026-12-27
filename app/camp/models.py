@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from sqlalchemy import Text, JSON, String, UniqueConstraint, func
 
 from app.extensions import db
@@ -52,9 +53,7 @@ class Camp(BaseModel):
             'is_active': self.is_active,
             'churches': [church.to_dict(for_api=for_api) for church in self.churches],
             'categories': [category.to_dict(for_api=for_api) for category in self.categories],
-            'custom_fields': [custom_field.to_dict(for_api=for_api) for custom_field in self.custom_fields],
-            'registrations': [registration.to_dict(for_api=for_api) for registration in self.registrations],
-            'registration_links': [registration_link.to_dict(for_api=for_api) for registration_link in self.registration_links]
+            'custom_fields': [custom_field.to_dict(for_api=for_api) for custom_field in self.custom_fields]
         }
 
 
@@ -98,24 +97,14 @@ class Church(BaseModel):
         UniqueConstraint('name', 'district', 'area', 'camp_id', name='church_name_district_area_camp_id_unique'),
     )
 
-    def to_dict(self, for_api=False, include_registrations=True):
-        if not include_registrations:
-            return {
-                'id': self.id,
-                'name': self.name,
-                'district': self.district,
-                'area': self.area,
-                'camp_id': self.camp_id,
-                'region': self.region
-            }
+    def to_dict(self, for_api=False):
         return {
             'id': self.id,
             'name': self.name,
             'district': self.district,
             'area': self.area,
             'camp_id': self.camp_id,
-            'region': self.region,
-            'registrations': [registration.to_dict(for_api=for_api, include_payments=True) for registration in self.registrations]
+            'region': self.region
         }
 
 
@@ -139,8 +128,7 @@ class Category(BaseModel):
             'discount_percentage': self.discount_percentage,
             'discount_amount': self.discount_amount,
             'camp_id': self.camp_id,
-            'is_default': self.is_default,
-            'registrations': [registration.to_dict(for_api=for_api) for registration in self.registrations]
+            'is_default': self.is_default
         }
 
 
@@ -220,9 +208,18 @@ class RegistrationLink(BaseModel):
             'expires_at': self.expires_at,
             'usage_limit': self.usage_limit,
             'usage_count': self.usage_count,
-            'created_by': self.created_by,
-            'registrations': [registration.to_dict(for_api=for_api) for registration in self.registrations]
+            'created_by': self.created_by
         }
+
+
+def price_for(camp, category) -> Decimal:
+    """What a camper in this category pays: the camp fee less the category's discount."""
+    fee = Decimal(camp.base_fee)
+    if category.discount_amount and category.discount_amount > 0:
+        fee -= Decimal(category.discount_amount)
+    elif category.discount_percentage and category.discount_percentage > 0:
+        fee -= fee * Decimal(category.discount_percentage) / 100
+    return max(fee, Decimal('0')).quantize(Decimal('0.01'))
 
 
 class Registration(BaseModel):
@@ -250,6 +247,11 @@ class Registration(BaseModel):
     registration_date = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     otp_code = db.Column(db.String(6), nullable=True, default=None)
     otp_requested = db.Column(db.Boolean, default=False, nullable=False)
+    # The two columns above are no longer used; codes are now stored hashed, below.
+    otp_hash = db.Column(db.String(64))
+    otp_sent_at = db.Column(db.DateTime)
+    otp_expires_at = db.Column(db.DateTime)
+    otp_attempts = db.Column(db.Integer, default=0, nullable=False, server_default='0')
     
     # Relationships
     payments = db.relationship(
@@ -270,18 +272,7 @@ class Registration(BaseModel):
     
     def calculate_total_amount(self):
         """Calculate total amount based on base fee and category discount"""
-        base_fee = float(self.camp.base_fee)
-        category = self.category
-        
-        if category.discount_amount and category.discount_amount > 0:
-            # Fixed amount discount
-            return max(0, base_fee - float(category.discount_amount))
-        elif category.discount_percentage and category.discount_percentage > 0:
-            # Percentage discount
-            discount = base_fee * (float(category.discount_percentage) / 100)
-            return max(0, base_fee - discount)
-        
-        return base_fee
+        return price_for(self.camp, self.category)
 
     def get_total_payments(self):
         """Calculate total amount paid by this registration.
@@ -315,7 +306,8 @@ class Registration(BaseModel):
             Registration,
             Registration.id == registration_payments.c.registration_id,
         ).filter(
-            Payment.id.in_(my_payment_ids)
+            Payment.id.in_(my_payment_ids),
+            Payment.is_void.is_(False)
         ).group_by(Payment.id).all()
 
         owed_by_me = float(self.total_amount or 0)
@@ -337,7 +329,7 @@ class Registration(BaseModel):
     
     def get_outstanding_balance(self):
         """Calculate outstanding balance for this registration"""
-        return float(self.total_amount) - self.get_total_payments()
+        return round(float(self.total_amount) - self.get_total_payments(), 2)
     
     def is_fully_paid(self):
         """Check if registration is fully paid"""
@@ -388,6 +380,10 @@ class Payment(BaseModel):
     payment_reference = db.Column(db.String(100), nullable=True)
     payment_metadata = db.Column(JSON, nullable=True)
     camp_id = db.Column(String(36), db.ForeignKey('camps.id'), nullable=False)
+    is_void = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
+    void_reason = db.Column(db.Text)
+    voided_by = db.Column(String(36), db.ForeignKey('users.id', name='fk_payments_voided_by'))
+    voided_at = db.Column(db.DateTime)
     
     # Relationships
     registrations = db.relationship(
@@ -411,6 +407,8 @@ class Payment(BaseModel):
             'recorded_by': self.recorded_by,
             'payment_reference': self.payment_reference,
             'payment_metadata': self.payment_metadata,
+            'is_void': self.is_void,
+            'void_reason': self.void_reason,
         }
         
         if for_api:
@@ -448,6 +446,9 @@ class Financial(BaseModel):
     # Optional fields for better tracking
     approved_by = db.Column(db.String(100))  # Who approved this transaction
     is_deleted = db.Column(db.Boolean, default=False, nullable=False)
+    delete_reason = db.Column(db.Text)
+    deleted_by = db.Column(String(36), db.ForeignKey('users.id', name='fk_financials_deleted_by'))
+    deleted_at = db.Column(db.DateTime)
     camp_id = db.Column(String(36), db.ForeignKey('camps.id'), nullable=False)
 
 
@@ -475,6 +476,9 @@ class Financial(BaseModel):
             'recorded_by': self.recorded_by,
             'approved_by': self.approved_by,
             'is_deleted': self.is_deleted,
+            'delete_reason': self.delete_reason,
+            'deleted_by': self.deleted_by,
+            'deleted_at': self.deleted_at,
             'camp_id': self.camp_id,
         }
 
@@ -518,7 +522,9 @@ class Purchase(BaseModel):
     is_item_supplied = db.Column(db.Boolean, default=False, nullable=True)  # Whether items have been supplied after purchase
     
     # Keep inventory_ids for backward compatibility (will be deprecated)
-    inventory_ids = db.Column(db.String(100), nullable=True)
+    inventory_ids = db.Column(db.Text, nullable=True)
+
+    seller = db.relationship('User', lazy='joined')
 
     def to_dict(self):
         return {
@@ -527,7 +533,7 @@ class Purchase(BaseModel):
             'purchase_date': self.purchase_date,
             'camp_id': self.camp_id,
             'items': self.items,
-            'sold_by': self.sold_by,
+            'sold_by': self.seller.full_name if self.seller else self.sold_by,
             'camper_name': self.camper_name,
             'is_item_supplied': self.is_item_supplied,
             # Include legacy field for backward compatibility
@@ -627,7 +633,7 @@ class Room(BaseModel):
     adjoining_to = db.Column(String(36), nullable=True, default=None)
 
     # Relationships
-    room_allocations = db.relationship('RoomAllocation', backref='room', lazy=True, cascade='all, delete-orphan')
+    room_allocations = db.relationship('RoomAllocation', backref='room', lazy='selectin', cascade='all, delete-orphan')
 
     __table_args__ = (
         UniqueConstraint("hostel_name", "block", "room_number", "camp_id", name="uq_room_number_camp"),
@@ -638,10 +644,12 @@ class Room(BaseModel):
 
     def get_current_occupancy(self):
         """Get current number of campers allocated to this room"""
-        return len([allocation for allocation in self.room_allocations])
+        return sum(1 for allocation in self.room_allocations if allocation.is_active)
 
     def get_available_capacity(self):
-        """Get available capacity in this room"""
+        """Beds that can still be given out. A damaged room has none."""
+        if self.is_damaged:
+            return 0
         total_capacity = self.room_capacity + self.extra_beds
         current_occupancy = self.get_current_occupancy()
         return max(0, total_capacity - current_occupancy)

@@ -115,7 +115,7 @@ class ReportService:
                 return None
 
             registrations = Registration.query.filter_by(camp_id=camp_id).all()
-            payments = Payment.query.filter_by(camp_id=camp_id).all()
+            payments = Payment.query.filter_by(camp_id=camp_id, is_void=False).all()
             churches = Church.query.filter_by(camp_id=camp_id).all()
             categories = Category.query.filter_by(camp_id=camp_id).all()
             links = RegistrationLink.query.filter_by(camp_id=camp_id).all()

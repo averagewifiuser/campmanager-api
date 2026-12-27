@@ -1,6 +1,5 @@
-from flask import request, current_app
-from apiflask import APIBlueprint
-from flask_jwt_extended import jwt_required
+from flask import current_app, g, request
+from app._shared.blueprint import Blueprint
 
 from .models import Camp, Church, Category, CustomField, RegistrationLink, Registration, Payment, Pledge
 from .schemas import (
@@ -43,16 +42,9 @@ from .schemas import (
     RegistrationListResponseWrapperSchema,
     RegistrationFormResponseWrapperSchema,
 
-    # Payment Schemas
-    PaymentCreateRequestSchema,
-    PaymentListResponseWrapperSchema,
-    PaymentResponseWrapperSchema,
-    
-    # Financial Schemas
-    FinancialRequestWrapperSchema,
-    FinancialListResponseWrapperSchema,
-    FinancialResponseWrapperSchema,
-    
+    PaymentStatusRequestSchema,
+    QrDecodeRequestSchema,
+
     # Inventory Schemas
     InventoryRequestWrapperSchema,
     InventoryResponseWrapperSchema,
@@ -103,12 +95,18 @@ from .schemas import (
     EmailQrSchema
 )
 from app._shared.schemas import SuccessMessageWrapperSchema
-from .services import CampService, ChurchService, CategoryService, CustomFieldService, RegistrationLinkService, RegistrationService, PaymentService, FinancialService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
-from .._shared.auth import token_required, role_required, camp_owner_required, optional_auth, get_current_user
+from ..extensions import limiter
+from .public_routes import SIGN_UP_LIMIT
+from .camper_lookup import camper_from_text
+from .qr_email import send_qr_card
+from .services import CampService, ChurchService, CategoryService, CustomFieldService, RegistrationLinkService, RegistrationService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
+from .._shared.access import CAMPER_READERS, allow, require_camp_access
+from .._shared.api_errors import NotFoundError, ValidationError
+from .._shared.auth import get_current_user
 
 
 # Create APIBlueprint for camp management
-camp_bp = APIBlueprint('camp', __name__, url_prefix='/camps')
+camp_bp = Blueprint('camp', __name__, url_prefix='/camps')
 
 # Initialize services
 camp_service = CampService()
@@ -117,8 +115,6 @@ category_service = CategoryService()
 custom_field_service = CustomFieldService()
 registration_link_service = RegistrationLinkService()
 registration_service = RegistrationService()
-payment_service = PaymentService()
-financial_service = FinancialService()
 inventory_service = InventoryService()
 purchase_service = PurchaseService()
 pledge_service = PledgeService()
@@ -137,8 +133,6 @@ food_allocation_service = FoodAllocationService()
     summary='Get camps for current user',
     description='Retrieve all camps managed by the authenticated user'
 )
-@token_required
-# @role_required('camp_manager')
 def get_camps():
     """Get camps for current user"""
     try:
@@ -155,7 +149,7 @@ def get_camps():
             'data': {
                 'code': 'GET_CAMPS_ERROR',
                 'message': 'Failed to retrieve camps',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -166,8 +160,6 @@ def get_camps():
     summary='Create custom field',
     description='Create a new custom field for a camp'
 )
-@token_required
-#@camp_owner_required()
 def create_custom_field(camp_id, json_data):
     """Create custom field"""
     try:
@@ -194,7 +186,7 @@ def create_custom_field(camp_id, json_data):
             'data': {
                 'code': 'CREATE_CUSTOM_FIELD_ERROR',
                 'message': 'Failed to create custom field',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
         
@@ -204,7 +196,6 @@ def create_custom_field(camp_id, json_data):
     summary='Get registration link details',
     description='Get details of a specific registration link'
 )
-@token_required
 def get_registration_link(link_id):
     """Get registration link details"""
     try:
@@ -218,19 +209,7 @@ def get_registration_link(link_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
 
-        # if str(link.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
-        
         return {
             'data': link.to_dict()
         }, 200
@@ -241,7 +220,7 @@ def get_registration_link(link_id):
             'data': {
                 'code': 'GET_LINK_ERROR',
                 'message': 'Failed to retrieve registration link',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 # =============================================================================
@@ -254,16 +233,11 @@ def get_registration_link(link_id):
     summary='Get registration details',
     description='Get details of a specific registration'
 )
-# @token_required
 def get_registration(registration_id):
     """Get registration details"""
     try:
         # Verify user owns the camp that owns this registration
         registration = registration_service.get_registration_by_id(registration_id)
-        registration_data = registration.to_dict(include_payments=True)
-        registration_data["church"] = registration.church.to_dict(
-                for_api=False, include_registrations=False
-            )
         if not registration:
             return {
                 'data': {
@@ -272,17 +246,9 @@ def get_registration(registration_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(registration.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
+
+        registration_data = registration.to_dict(include_payments=True)
+        registration_data['church'] = registration.church.to_dict()
         
         return {
             'data': registration_data
@@ -294,7 +260,7 @@ def get_registration(registration_id):
             'data': {
                 'code': 'GET_REGISTRATION_ERROR',
                 'message': 'Failed to retrieve registration',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -306,7 +272,6 @@ def get_registration(registration_id):
     summary='Update registration',
     description='Update registration details'
 )
-@token_required
 def update_registration(registration_id, json_data):
     """Update registration"""
     try:
@@ -320,17 +285,6 @@ def update_registration(registration_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(registration.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         update_data = json_data['data']
         updated_registration = registration_service.update_registration(registration_id, update_data)
@@ -353,7 +307,7 @@ def update_registration(registration_id, json_data):
             'data': {
                 'code': 'UPDATE_REGISTRATION_ERROR',
                 'message': 'Failed to update registration',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -364,7 +318,6 @@ def update_registration(registration_id, json_data):
     summary='Cancel registration',
     description='Cancel/delete a registration'
 )
-@token_required
 def cancel_registration(registration_id):
     """Cancel registration"""
     try:
@@ -378,17 +331,6 @@ def cancel_registration(registration_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(registration.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         success = registration_service.cancel_registration(registration_id)
         if not success:
@@ -412,33 +354,18 @@ def cancel_registration(registration_id):
             'data': {
                 'code': 'CANCEL_REGISTRATION_ERROR',
                 'message': 'Failed to cancel registration',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.patch('/registrations/<registration_id>/payment')
-@camp_bp.input({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'has_paid': {'type': 'boolean'},
-                'payment_method': {'type': 'string'},
-                'transaction_id': {'type': 'string'}
-            },
-            'required': ['has_paid']
-        }
-    },
-    'required': ['data']
-})
+@camp_bp.input(PaymentStatusRequestSchema)
 @camp_bp.output(RegistrationResponseWrapperSchema)
 @camp_bp.doc(
     summary='Update payment status',
     description='Mark registration as paid/unpaid'
 )
-@token_required
 def update_payment_status(registration_id, json_data):
     """Update payment status"""
     try:
@@ -452,17 +379,6 @@ def update_payment_status(registration_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(registration.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         payment_data = json_data['data']
         updated_registration = registration_service.update_payment_status(registration_id, payment_data)
@@ -485,7 +401,7 @@ def update_payment_status(registration_id, json_data):
             'data': {
                 'code': 'UPDATE_PAYMENT_ERROR',
                 'message': 'Failed to update payment status',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -497,7 +413,6 @@ def update_payment_status(registration_id, json_data):
     summary='Update check-in status',
     description='Mark registration as checked in/out'
 )
-@token_required
 def update_checkin_status(registration_id, json_data):
     """Update check-in status"""
     try:
@@ -511,17 +426,6 @@ def update_checkin_status(registration_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(registration.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         checkin_data = json_data['data']
         updated_registration = registration_service.update_checkin_status(registration_id, checkin_data)
@@ -544,7 +448,7 @@ def update_checkin_status(registration_id, json_data):
             'data': {
                 'code': 'UPDATE_CHECKIN_ERROR',
                 'message': 'Failed to update check-in status',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -556,7 +460,6 @@ def update_checkin_status(registration_id, json_data):
     summary='Update registration link',
     description='Update registration link details'
 )
-@token_required
 def update_registration_link(link_id, json_data):
     """Update registration link"""
     try:
@@ -570,17 +473,6 @@ def update_registration_link(link_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(link.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         update_data = json_data['data']
         updated_link = registration_link_service.update_registration_link(link_id, update_data)
@@ -603,7 +495,7 @@ def update_registration_link(link_id, json_data):
             'data': {
                 'code': 'UPDATE_LINK_ERROR',
                 'message': 'Failed to update registration link',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -614,7 +506,6 @@ def update_registration_link(link_id, json_data):
     summary='Delete registration link',
     description='Delete registration link'
 )
-@token_required
 def delete_registration_link(link_id):
     """Delete registration link"""
     try:
@@ -628,17 +519,6 @@ def delete_registration_link(link_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(link.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         success = registration_link_service.delete_registration_link(link_id)
         if not success:
@@ -662,7 +542,7 @@ def delete_registration_link(link_id):
             'data': {
                 'code': 'DELETE_LINK_ERROR',
                 'message': 'Failed to delete registration link',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -673,7 +553,6 @@ def delete_registration_link(link_id):
     summary='Toggle registration link status',
     description='Activate or deactivate registration link'
 )
-@token_required
 def toggle_registration_link(link_id):
     """Toggle registration link active status"""
     try:
@@ -688,17 +567,6 @@ def toggle_registration_link(link_id):
                 }
             }, 404
         
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(link.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
-        
         updated_link = registration_link_service.toggle_registration_link(link_id)
         
         return {
@@ -711,7 +579,7 @@ def toggle_registration_link(link_id):
             'data': {
                 'code': 'TOGGLE_LINK_ERROR',
                 'message': 'Failed to toggle registration link',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -723,7 +591,6 @@ def toggle_registration_link(link_id):
     summary='Update custom field',
     description='Update custom field details'
 )
-@token_required
 def update_custom_field(field_id, json_data):
     """Update custom field"""
     try:
@@ -737,17 +604,6 @@ def update_custom_field(field_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(custom_field.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         update_data = json_data['data']
         updated_field = custom_field_service.update_custom_field(field_id, update_data)
@@ -770,7 +626,7 @@ def update_custom_field(field_id, json_data):
             'data': {
                 'code': 'UPDATE_CUSTOM_FIELD_ERROR',
                 'message': 'Failed to update custom field',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -781,7 +637,6 @@ def update_custom_field(field_id, json_data):
     summary='Delete custom field',
     description='Delete custom field from camp'
 )
-@token_required
 def delete_custom_field(field_id):
     """Delete custom field"""
     try:
@@ -795,17 +650,6 @@ def delete_custom_field(field_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(custom_field.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         success = custom_field_service.delete_custom_field(field_id)
         if not success:
@@ -829,7 +673,7 @@ def delete_custom_field(field_id):
             'data': {
                 'code': 'DELETE_CUSTOM_FIELD_ERROR',
                 'message': 'Failed to delete custom field',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -841,8 +685,6 @@ def delete_custom_field(field_id):
     summary='Create a new camp',
     description='Create a new camp for the authenticated camp manager'
 )
-@token_required
-@role_required('camp_manager')
 def create_camp(json_data):
     """Create a new camp"""
     try:
@@ -872,7 +714,7 @@ def create_camp(json_data):
             'data': {
                 'code': 'CREATE_CAMP_ERROR',
                 'message': 'Failed to create camp',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -883,8 +725,6 @@ def create_camp(json_data):
     summary='Get camp details',
     description='Get details of a specific camp'
 )
-@token_required
-#@camp_owner_required()
 def get_camp(camp_id):
     """Get camp details"""
     try:
@@ -909,7 +749,7 @@ def get_camp(camp_id):
             'data': {
                 'code': 'GET_CAMP_ERROR',
                 'message': 'Failed to retrieve camp',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -921,8 +761,6 @@ def get_camp(camp_id):
     summary='Update camp',
     description='Update details of a specific camp'
 )
-@token_required
-#@camp_owner_required()
 def update_camp(camp_id, json_data):
     """Update camp details"""
     try:
@@ -957,7 +795,7 @@ def update_camp(camp_id, json_data):
             'data': {
                 'code': 'UPDATE_CAMP_ERROR',
                 'message': 'Failed to update camp',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -968,8 +806,6 @@ def update_camp(camp_id, json_data):
     summary='Delete camp',
     description='Delete a specific camp and all related data'
 )
-@token_required
-#@camp_owner_required()
 def delete_camp(camp_id):
     """Delete camp"""
     try:
@@ -996,7 +832,7 @@ def delete_camp(camp_id):
             'data': {
                 'code': 'DELETE_CAMP_ERROR',
                 'message': 'Failed to delete camp',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1007,8 +843,6 @@ def delete_camp(camp_id):
     summary='Get camp statistics',
     description='Get registration and financial statistics for a camp'
 )
-@token_required
-#@camp_owner_required()
 def get_camp_stats(camp_id):
     """Get camp statistics"""
     try:
@@ -1023,6 +857,9 @@ def get_camp_stats(camp_id):
                 }
             }, 404
         
+        if not g.current_grant.allows(allow('payments', 'financials')):
+            stats.pop('total_revenue')
+
         return {
             'data': stats
         }, 200
@@ -1033,7 +870,7 @@ def get_camp_stats(camp_id):
             'data': {
                 'code': 'GET_STATS_ERROR',
                 'message': 'Failed to retrieve camp statistics',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1048,8 +885,6 @@ def get_camp_stats(camp_id):
     summary='Get churches for camp',
     description='Get all churches associated with a camp'
 )
-@token_required
-#@camp_owner_required()
 def get_churches(camp_id):
     """Get churches for camp"""
     try:
@@ -1065,7 +900,7 @@ def get_churches(camp_id):
             'data': {
                 'code': 'GET_CHURCHES_ERROR',
                 'message': 'Failed to retrieve churches',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1077,8 +912,6 @@ def get_churches(camp_id):
     summary='Add church to camp',
     description='Add a new church to a camp'
 )
-@token_required
-#@camp_owner_required()
 def create_church(camp_id, json_data):
     """Add church to camp"""
     try:
@@ -1105,7 +938,7 @@ def create_church(camp_id, json_data):
             'data': {
                 'code': 'CREATE_CHURCH_ERROR',
                 'message': 'Failed to create church',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
         
@@ -1117,8 +950,6 @@ def create_church(camp_id, json_data):
     summary='Add churches to camp',
     description='Add multiple churches to a camp'
 )
-# @token_required
-# #@camp_owner_required()
 def create_churches(camp_id, json_data):
     """Add churches to camp"""
     try:
@@ -1147,7 +978,7 @@ def create_churches(camp_id, json_data):
             'data': {
                 'code': 'CREATE_CHURCHES_ERROR',
                 'message': 'Failed to create churches',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1159,7 +990,6 @@ def create_churches(camp_id, json_data):
     summary='Update church',
     description='Update church details'
 )
-@token_required
 def update_church(church_id, json_data):
     """Update church"""
     try:
@@ -1173,17 +1003,6 @@ def update_church(church_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(church.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         update_data = json_data['data']
         updated_church = church_service.update_church(church_id, update_data)
@@ -1206,7 +1025,7 @@ def update_church(church_id, json_data):
             'data': {
                 'code': 'UPDATE_CHURCH_ERROR',
                 'message': 'Failed to update church',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1217,7 +1036,6 @@ def update_church(church_id, json_data):
     summary='Remove church',
     description='Remove church from camp'
 )
-@token_required
 def delete_church(church_id):
     """Remove church"""
     try:
@@ -1231,17 +1049,6 @@ def delete_church(church_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(church.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         church_service.delete_church(church_id)
         
@@ -1257,7 +1064,7 @@ def delete_church(church_id):
             'data': {
                 'code': 'DELETE_CHURCH_ERROR',
                 'message': 'Failed to remove church',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1272,8 +1079,6 @@ def delete_church(church_id):
     summary='Get categories for camp',
     description='Get all registration categories for a camp'
 )
-@token_required
-# #@camp_owner_required()
 def get_categories(camp_id):
     """Get categories for camp"""
     try:
@@ -1289,7 +1094,7 @@ def get_categories(camp_id):
             'data': {
                 'code': 'GET_CATEGORIES_ERROR',
                 'message': 'Failed to retrieve categories',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1301,8 +1106,6 @@ def get_categories(camp_id):
     summary='Create category',
     description='Create a new registration category for a camp'
 )
-@token_required
-#@camp_owner_required()
 def create_category(camp_id, json_data):
     """Create category"""
     try:
@@ -1329,7 +1132,7 @@ def create_category(camp_id, json_data):
             'data': {
                 'code': 'CREATE_CATEGORY_ERROR',
                 'message': 'Failed to create category',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1341,7 +1144,6 @@ def create_category(camp_id, json_data):
     summary='Update category',
     description='Update category details'
 )
-@token_required
 def update_category(category_id, json_data):
     """Update category"""
     try:
@@ -1355,17 +1157,6 @@ def update_category(category_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(category.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         update_data = json_data['data']
         updated_category = category_service.update_category(category_id, update_data)
@@ -1388,7 +1179,7 @@ def update_category(category_id, json_data):
             'data': {
                 'code': 'UPDATE_CATEGORY_ERROR',
                 'message': 'Failed to update category',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1399,7 +1190,6 @@ def update_category(category_id, json_data):
     summary='Delete category',
     description='Delete category from camp'
 )
-@token_required
 def delete_category(category_id):
     """Delete category"""
     try:
@@ -1413,17 +1203,6 @@ def delete_category(category_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(category.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
         
         success = category_service.delete_category(category_id)
         if not success:
@@ -1455,7 +1234,7 @@ def delete_category(category_id):
             'data': {
                 'code': 'DELETE_CATEGORY_ERROR',
                 'message': 'Failed to delete category',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1469,8 +1248,6 @@ def delete_category(category_id):
     summary='Get custom fields',
     description='Get all custom fields for a camp'
 )
-@token_required
-# #@camp_owner_required()
 def get_custom_fields(camp_id):
     """Get custom fields for camp"""
     try:
@@ -1486,7 +1263,7 @@ def get_custom_fields(camp_id):
             'data': {
                 'code': 'GET_CUSTOM_FIELDS_ERROR',
                 'message': 'Failed to retrieve custom fields',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1501,8 +1278,6 @@ def get_custom_fields(camp_id):
     summary='Get registration links',
     description='Get all registration links for a camp'
 )
-@token_required
-#@camp_owner_required()
 def get_registration_links(camp_id):
     """Get registration links for camp"""
     try:
@@ -1518,7 +1293,7 @@ def get_registration_links(camp_id):
             'data': {
                 'code': 'GET_LINKS_ERROR',
                 'message': 'Failed to retrieve registration links',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1530,8 +1305,6 @@ def get_registration_links(camp_id):
     summary='Create registration link',
     description='Create a new category-specific registration link'
 )
-@token_required
-#@camp_owner_required()
 def create_registration_link(camp_id, json_data):
     """Create registration link"""
     try:
@@ -1560,7 +1333,7 @@ def create_registration_link(camp_id, json_data):
             'data': {
                 'code': 'CREATE_LINK_ERROR',
                 'message': 'Failed to create registration link',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1575,7 +1348,6 @@ def create_registration_link(camp_id, json_data):
     summary='Get general registration form',
     description='Get registration form structure for general access (all categories)'
 )
-@optional_auth
 def get_registration_form(camp_id):
     """Get general registration form structure"""
     try:
@@ -1600,12 +1372,13 @@ def get_registration_form(camp_id):
             'data': {
                 'code': 'GET_FORM_ERROR',
                 'message': 'Failed to retrieve registration form',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.post('/<camp_id>/register')
+@limiter.limit(SIGN_UP_LIMIT)
 @camp_bp.input(RegistrationCreateRequestSchema)
 @camp_bp.output(RegistrationResponseWrapperSchema, status_code=201)
 @camp_bp.doc(
@@ -1638,7 +1411,7 @@ def submit_registration(camp_id, json_data):
             'data': {
                 'code': 'REGISTRATION_ERROR',
                 'message': 'Failed to submit registration',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -1650,8 +1423,6 @@ def submit_registration(camp_id, json_data):
     summary='Get camp registrations',
     description='Get all registrations for a camp (Manager only)'
 )
-@token_required
-#@camp_owner_required()
 def get_registrations(camp_id, query_data):
     """Get all registrations for camp"""
     try:
@@ -1667,312 +1438,7 @@ def get_registrations(camp_id, query_data):
             'data': {
                 'code': 'GET_REGISTRATIONS_ERROR',
                 'message': 'Failed to retrieve registrations',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-# =============================================================================
-# PAYMENT ROUTES
-# =============================================================================
-
-@camp_bp.get('/<camp_id>/payments')
-# @camp_bp.output(PaymentListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camp payments',
-    description='Get all payments for a camp (Manager only)'
-)
-@token_required
-# #@camp_owner_required()
-def get_payments(camp_id):
-    """Get all payments for camp"""
-    try:
-        payments = payment_service.get_payments_by_camp(camp_id)
-        return {
-            'data': payments
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get payments error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_PAYMENTS_ERROR',
-                'message': 'Failed to retrieve payments',
-                'details': {'error': str(e)}
-            }
-        }, 500
-    
-@camp_bp.post('/<camp_id>/payments')
-@camp_bp.input(PaymentCreateRequestSchema)
-# @camp_bp.output(PaymentResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Create payment',
-    description='Create a new payment for a camp'
-)
-@token_required
-# #@camp_owner_required()
-def create_payment(camp_id, json_data):
-    """Create payment"""
-    try:
-        payment_data = json_data['data']
-        payment_data['camp_id'] = camp_id
-        payment_data['recorded_by'] = str(get_current_user().id)
-        
-        new_payments = payment_service.create_payment(payment_data, user_id=str(get_current_user().id))
-        
-        return {
-            'data': new_payments
-        }, 201
-        
-    except Exception as e:
-        current_app.logger.error(f"Create payment error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CREATE_PAYMENT_ERROR',
-                'message': 'Failed to create payment',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-# =============================================================================
-# FINANCIAL ROUTES
-# =============================================================================
-
-@camp_bp.get('/<camp_id>/financials')
-@camp_bp.output(FinancialListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camp financials',
-    description='Get all financial records for a camp (Manager only)'
-)
-@token_required
-#@camp_owner_required()
-def get_camp_financials(camp_id):
-    """Get all financial records for camp"""
-    try:
-        financials = financial_service.get_financials_by_camp(camp_id)
-        
-        return {
-            'data': financials
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get financials error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FINANCIALS_ERROR',
-                'message': 'Failed to retrieve financial records',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-@camp_bp.post('/<camp_id>/financials')
-@camp_bp.input(FinancialRequestWrapperSchema)
-@camp_bp.output(FinancialResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Create financial record',
-    description='Create a new financial record for a camp'
-)
-@token_required
-#@camp_owner_required()
-def create_financial(camp_id, json_data):
-    """Create financial record"""
-    try:
-        financial_data = json_data['data']
-        # Ensure recorded_by is captured from authenticated user
-        financial_data['recorded_by'] = str(get_current_user().id)
-        
-        new_financial = financial_service.create_financial(financial_data, camp_id)
-        
-        # Normalize recorded_by to the user's full name for response consistency (like payments)
-        result = new_financial.to_dict()
-        result['recorded_by'] = get_current_user().full_name
-        
-        return {
-            'data': result
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
                 'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Create financial error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CREATE_FINANCIAL_ERROR',
-                'message': 'Failed to create financial record',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-@camp_bp.get('/financials/<financial_id>')
-@camp_bp.output(FinancialResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get financial record details',
-    description='Get details of a specific financial record'
-)
-@token_required
-def get_financial(financial_id):
-    """Get financial record details"""
-    try:
-        # Verify user owns the camp that owns this financial record
-        financial = financial_service.get_financial_by_id(financial_id)
-        if not financial:
-            return {
-                'data': {
-                    'code': 'FINANCIAL_NOT_FOUND',
-                    'message': 'Financial record not found',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(financial.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
-        
-        return {
-            'data': financial.to_dict()
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get financial error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FINANCIAL_ERROR',
-                'message': 'Failed to retrieve financial record',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-@camp_bp.put('/financials/<financial_id>')
-@camp_bp.input(FinancialRequestWrapperSchema)
-@camp_bp.output(FinancialResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Update financial record',
-    description='Update financial record details'
-)
-@token_required
-def update_financial(financial_id, json_data):
-    """Update financial record"""
-    try:
-        # Verify user owns the camp that owns this financial record
-        financial = financial_service.get_financial_by_id(financial_id)
-        if not financial:
-            return {
-                'data': {
-                    'code': 'FINANCIAL_NOT_FOUND',
-                    'message': 'Financial record not found',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(financial.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
-        
-        update_data = json_data['data']
-        updated_financial = financial_service.update_financial(financial_id, update_data)
-        
-        return {
-            'data': updated_financial.to_dict()
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Update financial error: {str(e)}")
-        return {
-            'data': {
-                'code': 'UPDATE_FINANCIAL_ERROR',
-                'message': 'Failed to update financial record',
-                'details': {'error': str(e)}
-            }
-        }, 500
-
-
-@camp_bp.delete('/financials/<financial_id>')
-@camp_bp.output(SuccessMessageWrapperSchema)
-@camp_bp.doc(
-    summary='Delete financial record',
-    description='Delete/soft delete a financial record'
-)
-@token_required
-def delete_financial(financial_id):
-    """Delete financial record"""
-    try:
-        # Verify user owns the camp that owns this financial record
-        financial = financial_service.get_financial_by_id(financial_id)
-        if not financial:
-            return {
-                'data': {
-                    'code': 'FINANCIAL_NOT_FOUND',
-                    'message': 'Financial record not found',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # if str(financial.camp.camp_manager_id) != str(user.id):
-        #     return {
-        #         'data': {
-        #             'code': 'AUTHORIZATION_ERROR',
-        #             'message': 'Access denied',
-        #             'details': None
-        #         }
-        #     }, 403
-        
-        success = financial_service.delete_financial(financial_id)
-        if not success:
-            return {
-                'data': {
-                    'code': 'DELETE_FAILED',
-                    'message': 'Failed to delete financial record',
-                    'details': None
-                }
-            }, 400
-        
-        return {
-            'data': {
-                'message': 'Financial record deleted successfully'
-            }
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Delete financial error: {str(e)}")
-        return {
-            'data': {
-                'code': 'DELETE_FINANCIAL_ERROR',
-                'message': 'Failed to delete financial record',
-                'details': {'error': str(e)}
             }
         }, 500
 
@@ -1987,8 +1453,6 @@ def delete_financial(financial_id):
     summary='Get camp inventory',
     description='Get all inventory items for a camp (Manager only)'
 )
-@token_required
-# #@camp_owner_required()
 def get_camp_inventory(camp_id):
     """Get all inventory items for camp"""
     try:
@@ -2004,7 +1468,7 @@ def get_camp_inventory(camp_id):
             'data': {
                 'code': 'GET_INVENTORY_ERROR',
                 'message': 'Failed to retrieve inventory items',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2016,8 +1480,6 @@ def get_camp_inventory(camp_id):
     summary='Create inventory item',
     description='Create a new inventory item for a camp'
 )
-@token_required
-# #@camp_owner_required()
 def create_inventory_item(camp_id, json_data):
     """Create inventory item"""
     try:
@@ -2044,7 +1506,7 @@ def create_inventory_item(camp_id, json_data):
             'data': {
                 'code': 'CREATE_INVENTORY_ERROR',
                 'message': 'Failed to create inventory item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2055,20 +1517,11 @@ def create_inventory_item(camp_id, json_data):
     summary='Get inventory item details',
     description='Get details of a specific inventory item'
 )
-@token_required
 def get_inventory_item(inventory_id):
     """Get inventory item details"""
     try:
         # Get camp_id from query params or determine from inventory item
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         inventory_item = inventory_service.get_inventory_by_id(inventory_id, camp_id)
         if not inventory_item:
@@ -2090,7 +1543,7 @@ def get_inventory_item(inventory_id):
             'data': {
                 'code': 'GET_INVENTORY_ITEM_ERROR',
                 'message': 'Failed to retrieve inventory item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2102,21 +1555,11 @@ def get_inventory_item(inventory_id):
     summary='Update inventory item',
     description='Update inventory item details'
 )
-@token_required
 def update_inventory_item(inventory_id, json_data):
     """Update inventory item"""
     try:
         update_data = json_data['data']
-        camp_id = update_data.get('camp_id')
-        
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         updated_inventory = inventory_service.update_inventory(inventory_id, update_data, camp_id)
         
@@ -2147,7 +1590,7 @@ def update_inventory_item(inventory_id, json_data):
             'data': {
                 'code': 'UPDATE_INVENTORY_ERROR',
                 'message': 'Failed to update inventory item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2158,19 +1601,10 @@ def update_inventory_item(inventory_id, json_data):
     summary='Delete inventory item',
     description='Delete/soft delete an inventory item'
 )
-@token_required
 def delete_inventory_item(inventory_id):
     """Delete inventory item"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         success = inventory_service.delete_inventory(inventory_id, camp_id)
         if not success:
@@ -2194,7 +1628,7 @@ def delete_inventory_item(inventory_id):
             'data': {
                 'code': 'DELETE_INVENTORY_ERROR',
                 'message': 'Failed to delete inventory item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2209,8 +1643,6 @@ def delete_inventory_item(inventory_id):
     summary='Get camp purchases',
     description='Get all purchase records for a camp (Manager only)'
 )
-@token_required
-# #@camp_owner_required()
 def get_camp_purchases(camp_id):
     """Get all purchase records for camp"""
     try:
@@ -2226,7 +1658,7 @@ def get_camp_purchases(camp_id):
             'data': {
                 'code': 'GET_PURCHASES_ERROR',
                 'message': 'Failed to retrieve purchase records',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2238,8 +1670,6 @@ def get_camp_purchases(camp_id):
     summary='Create purchase record',
     description='Create a new purchase record for a camp'
 )
-@token_required
-# #@camp_owner_required()
 def create_purchase(camp_id, json_data):
     """Create purchase record"""
     try:
@@ -2267,7 +1697,7 @@ def create_purchase(camp_id, json_data):
             'data': {
                 'code': 'CREATE_PURCHASE_ERROR',
                 'message': 'Failed to create purchase record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2278,19 +1708,10 @@ def create_purchase(camp_id, json_data):
     summary='Get purchase record details',
     description='Get details of a specific purchase record'
 )
-@token_required
 def get_purchase(purchase_id):
     """Get purchase record details"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         purchase = purchase_service.get_purchase_by_id(purchase_id, camp_id)
         if not purchase:
@@ -2312,7 +1733,7 @@ def get_purchase(purchase_id):
             'data': {
                 'code': 'GET_PURCHASE_ERROR',
                 'message': 'Failed to retrieve purchase record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2324,22 +1745,12 @@ def get_purchase(purchase_id):
     summary='Update purchase record',
     description='Update purchase record details'
 )
-@token_required
 def update_purchase(purchase_id, json_data):
     """Update purchase record"""
     try:
         update_data = json_data['data']
-        camp_id = update_data.pop('camp_id')
-
-        
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
+        update_data.pop('camp_id', None)
         
         updated_purchase = purchase_service.update_purchase(purchase_id, update_data, camp_id)
         
@@ -2370,7 +1781,7 @@ def update_purchase(purchase_id, json_data):
             'data': {
                 'code': 'UPDATE_PURCHASE_ERROR',
                 'message': 'Failed to update purchase record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2381,19 +1792,10 @@ def update_purchase(purchase_id, json_data):
     summary='Delete purchase record',
     description='Delete a purchase record'
 )
-@token_required
 def delete_purchase(purchase_id):
     """Delete purchase record"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         success = purchase_service.delete_purchase(purchase_id, camp_id)
         if not success:
@@ -2417,7 +1819,7 @@ def delete_purchase(purchase_id):
             'data': {
                 'code': 'DELETE_PURCHASE_ERROR',
                 'message': 'Failed to delete purchase record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2432,8 +1834,6 @@ def delete_purchase(purchase_id):
     summary='Get camp pledges',
     description='Get all pledge records for a camp (Manager only)'
 )
-@token_required
-# #@camp_owner_required()
 def get_camp_pledges(camp_id):
     """Get all pledge records for camp"""
     try:
@@ -2457,7 +1857,7 @@ def get_camp_pledges(camp_id):
             'data': {
                 'code': 'GET_PLEDGES_ERROR',
                 'message': 'Failed to retrieve pledge records',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2469,8 +1869,6 @@ def get_camp_pledges(camp_id):
     summary='Create pledge record',
     description='Create a new pledge record for a camp'
 )
-@token_required
-# #@camp_owner_required()
 def create_pledge(camp_id, json_data):
     """Create pledge record"""
     try:
@@ -2497,7 +1895,7 @@ def create_pledge(camp_id, json_data):
             'data': {
                 'code': 'CREATE_PLEDGE_ERROR',
                 'message': 'Failed to create pledge record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2508,19 +1906,10 @@ def create_pledge(camp_id, json_data):
     summary='Get pledge record details',
     description='Get details of a specific pledge record'
 )
-@token_required
 def get_pledge(pledge_id):
     """Get pledge record details"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         pledge = pledge_service.get_pledge_by_id(pledge_id, camp_id)
         if not pledge:
@@ -2542,7 +1931,7 @@ def get_pledge(pledge_id):
             'data': {
                 'code': 'GET_PLEDGE_ERROR',
                 'message': 'Failed to retrieve pledge record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2554,21 +1943,11 @@ def get_pledge(pledge_id):
     summary='Update pledge record',
     description='Update pledge record details'
 )
-@token_required
 def update_pledge(pledge_id, json_data):
     """Update pledge record"""
     try:
         update_data = json_data['data']
-        camp_id = update_data.get('camp_id')
-        
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         updated_pledge = pledge_service.update_pledge(pledge_id, update_data, camp_id)
         
@@ -2599,7 +1978,7 @@ def update_pledge(pledge_id, json_data):
             'data': {
                 'code': 'UPDATE_PLEDGE_ERROR',
                 'message': 'Failed to update pledge record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2610,19 +1989,10 @@ def update_pledge(pledge_id, json_data):
     summary='Delete pledge record',
     description='Delete a pledge record'
 )
-@token_required
 def delete_pledge(pledge_id):
     """Delete pledge record"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         success = pledge_service.delete_pledge(pledge_id, camp_id)
         if not success:
@@ -2646,37 +2016,16 @@ def delete_pledge(pledge_id):
             'data': {
                 'code': 'DELETE_PLEDGE_ERROR',
                 'message': 'Failed to delete pledge record',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.get('/<camp_id>/pledges/stats')
-@camp_bp.output({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'total_pledges': {'type': 'integer'},
-                'total_amount': {'type': 'number'},
-                'pending_pledges': {'type': 'integer'},
-                'pending_amount': {'type': 'number'},
-                'fulfilled_pledges': {'type': 'integer'},
-                'fulfilled_amount': {'type': 'number'},
-                'cancelled_pledges': {'type': 'integer'},
-                'cancelled_amount': {'type': 'number'},
-                'fulfillment_rate': {'type': 'number'}
-            }
-        }
-    }
-})
 @camp_bp.doc(
     summary='Get pledge statistics',
     description='Get pledge statistics for a camp (Manager only)'
 )
-@token_required
-# #@camp_owner_required()
 def get_pledge_stats(camp_id):
     """Get pledge statistics for camp"""
     try:
@@ -2692,7 +2041,7 @@ def get_pledge_stats(camp_id):
             'data': {
                 'code': 'GET_PLEDGE_STATS_ERROR',
                 'message': 'Failed to retrieve pledge statistics',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2703,19 +2052,10 @@ def get_pledge_stats(camp_id):
     summary='Get camper pledges',
     description='Get all pledges for a specific camper'
 )
-@token_required
 def get_camper_pledges(registration_id):
     """Get all pledges for a specific camper"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         pledges = pledge_service.get_pledges_by_camper(registration_id, camp_id)
         
@@ -2729,7 +2069,7 @@ def get_camper_pledges(registration_id):
             'data': {
                 'code': 'GET_CAMPER_PLEDGES_ERROR',
                 'message': 'Failed to retrieve camper pledges',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2741,23 +2081,12 @@ def get_camper_pledges(registration_id):
     summary='Change pledge status',
     description='Change the status of a pledge between pending, fulfilled, and cancelled'
 )
-@token_required
 def change_pledge_status(pledge_id, json_data):
     """Change pledge status"""
     try:
-        # camp_id = request.args.get('camp_id')
-        # if not camp_id:
-        #     return {
-        #         'data': {
-        #             'code': 'MISSING_CAMP_ID',
-        #             'message': 'Camp ID is required',
-        #             'details': None
-        #         }
-        #     }, 400
-        
         status_data = json_data['data']
         new_status = status_data['status']
-        camp_id = status_data.get('camp_id')
+        camp_id = g.camp_id
         
         updated_pledge = pledge_service.change_pledge_status(pledge_id, new_status, camp_id)
         
@@ -2796,7 +2125,7 @@ def change_pledge_status(pledge_id, json_data):
             'data': {
                 'code': 'CHANGE_PLEDGE_STATUS_ERROR',
                 'message': 'Failed to change pledge status',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2812,21 +2141,11 @@ def change_pledge_status(pledge_id, json_data):
     summary='Add pledge fulfillment',
     description='Add a partial fulfillment to a pledge'
 )
-@token_required
 def add_pledge_fulfillment(pledge_id, json_data):
     """Add pledge fulfillment"""
     try:
         fulfillment_data = json_data['data']
-        camp_id = request.args.get('camp_id')
-        
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         recorded_by = str(get_current_user().id)
         fulfillment = pledge_service.add_fulfillment(pledge_id, fulfillment_data, recorded_by, camp_id)
@@ -2858,7 +2177,7 @@ def add_pledge_fulfillment(pledge_id, json_data):
             'data': {
                 'code': 'ADD_FULFILLMENT_ERROR',
                 'message': 'Failed to add pledge fulfillment',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2869,19 +2188,10 @@ def add_pledge_fulfillment(pledge_id, json_data):
     summary='Get pledge fulfillments',
     description='Get all fulfillments for a specific pledge'
 )
-@token_required
 def get_pledge_fulfillments(pledge_id):
     """Get pledge fulfillments"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         fulfillments = pledge_service.get_pledge_fulfillments(pledge_id, camp_id)
         
@@ -2895,7 +2205,7 @@ def get_pledge_fulfillments(pledge_id):
             'data': {
                 'code': 'GET_FULFILLMENTS_ERROR',
                 'message': 'Failed to retrieve pledge fulfillments',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2906,19 +2216,10 @@ def get_pledge_fulfillments(pledge_id):
     summary='Delete pledge fulfillment',
     description='Delete a specific pledge fulfillment and adjust pledge accordingly'
 )
-@token_required
 def delete_pledge_fulfillment(fulfillment_id):
     """Delete pledge fulfillment"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         success = pledge_service.delete_fulfillment(fulfillment_id, camp_id)
         if not success:
@@ -2942,7 +2243,7 @@ def delete_pledge_fulfillment(fulfillment_id):
             'data': {
                 'code': 'DELETE_FULFILLMENT_ERROR',
                 'message': 'Failed to delete pledge fulfillment',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2957,8 +2258,6 @@ def delete_pledge_fulfillment(fulfillment_id):
     summary='Get camp rooms',
     description='Get all rooms for a camp (Manager only)'
 )
-@token_required
-#@camp_owner_required()
 def get_camp_rooms(camp_id):
     """Get all rooms for camp"""
     try:
@@ -2974,7 +2273,7 @@ def get_camp_rooms(camp_id):
             'data': {
                 'code': 'GET_ROOMS_ERROR',
                 'message': 'Failed to retrieve rooms',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -2986,8 +2285,6 @@ def get_camp_rooms(camp_id):
     summary='Create room',
     description='Create a new room for a camp'
 )
-@token_required
-#@camp_owner_required()
 def create_room(camp_id, json_data):
     """Create room"""
     try:
@@ -3014,7 +2311,7 @@ def create_room(camp_id, json_data):
             'data': {
                 'code': 'CREATE_ROOM_ERROR',
                 'message': 'Failed to create room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3025,7 +2322,6 @@ def create_room(camp_id, json_data):
     summary='Get room details',
     description='Get details of a specific room'
 )
-@token_required
 def get_room(room_id):
     """Get room details"""
     try:
@@ -3039,10 +2335,6 @@ def get_room(room_id):
                 }
             }, 404
         
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
-        
         return {
             'data': room.to_dict()
         }, 200
@@ -3053,7 +2345,7 @@ def get_room(room_id):
             'data': {
                 'code': 'GET_ROOM_ERROR',
                 'message': 'Failed to retrieve room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3065,7 +2357,6 @@ def get_room(room_id):
     summary='Update room',
     description='Update room details'
 )
-@token_required
 def update_room(room_id, json_data):
     """Update room"""
     try:
@@ -3078,10 +2369,6 @@ def update_room(room_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         update_data = json_data['data']
         updated_room = room_service.update_room(room_id, update_data)
@@ -3104,7 +2391,7 @@ def update_room(room_id, json_data):
             'data': {
                 'code': 'UPDATE_ROOM_ERROR',
                 'message': 'Failed to update room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3115,7 +2402,6 @@ def update_room(room_id, json_data):
     summary='Delete room',
     description='Delete a room'
 )
-@token_required
 def delete_room(room_id):
     """Delete room"""
     try:
@@ -3128,10 +2414,6 @@ def delete_room(room_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         success = room_service.delete_room(room_id)
         if not success:
@@ -3155,7 +2437,7 @@ def delete_room(room_id):
             'data': {
                 'code': 'DELETE_ROOM_ERROR',
                 'message': 'Failed to delete room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3166,8 +2448,6 @@ def delete_room(room_id):
     summary='Get available rooms',
     description='Get all available rooms for a camp with optional gender filter'
 )
-@token_required
-#@camp_owner_required()
 def get_available_rooms(camp_id):
     """Get available rooms for camp"""
     try:
@@ -3184,7 +2464,7 @@ def get_available_rooms(camp_id):
             'data': {
                 'code': 'GET_AVAILABLE_ROOMS_ERROR',
                 'message': 'Failed to retrieve available rooms',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3199,8 +2479,6 @@ def get_available_rooms(camp_id):
     summary='Get camp room allocations',
     description='Get all room allocations for a camp (Manager only)'
 )
-@token_required
-#@camp_owner_required()
 def get_camp_room_allocations(camp_id):
     """Get all room allocations for camp"""
     try:
@@ -3216,7 +2494,7 @@ def get_camp_room_allocations(camp_id):
             'data': {
                 'code': 'GET_ROOM_ALLOCATIONS_ERROR',
                 'message': 'Failed to retrieve room allocations',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3228,8 +2506,6 @@ def get_camp_room_allocations(camp_id):
     summary='Allocate room',
     description='Allocate a room to a camper registration'
 )
-@token_required
-#@camp_owner_required()
 def allocate_room(camp_id, json_data):
     """Allocate room to camper"""
     try:
@@ -3256,7 +2532,7 @@ def allocate_room(camp_id, json_data):
             'data': {
                 'code': 'ALLOCATE_ROOM_ERROR',
                 'message': 'Failed to allocate room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3267,7 +2543,6 @@ def allocate_room(camp_id, json_data):
     summary='Get room allocation details',
     description='Get details of a specific room allocation'
 )
-@token_required
 def get_room_allocation(allocation_id):
     """Get room allocation details"""
     try:
@@ -3281,10 +2556,6 @@ def get_room_allocation(allocation_id):
                 }
             }, 404
         
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
-        
         return {
             'data': allocation.to_dict()
         }, 200
@@ -3295,7 +2566,7 @@ def get_room_allocation(allocation_id):
             'data': {
                 'code': 'GET_ROOM_ALLOCATION_ERROR',
                 'message': 'Failed to retrieve room allocation',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3307,7 +2578,6 @@ def get_room_allocation(allocation_id):
     summary='Update room allocation',
     description='Update room allocation details'
 )
-@token_required
 def update_room_allocation(allocation_id, json_data):
     """Update room allocation"""
     try:
@@ -3320,10 +2590,6 @@ def update_room_allocation(allocation_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         update_data = json_data['data']
         updated_allocation = room_allocation_service.update_allocation(allocation_id, update_data)
@@ -3346,7 +2612,7 @@ def update_room_allocation(allocation_id, json_data):
             'data': {
                 'code': 'UPDATE_ROOM_ALLOCATION_ERROR',
                 'message': 'Failed to update room allocation',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3357,7 +2623,6 @@ def update_room_allocation(allocation_id, json_data):
     summary='Deallocate room',
     description='Remove room allocation for a camper'
 )
-@token_required
 def deallocate_room(allocation_id):
     """Deallocate room from camper"""
     try:
@@ -3370,10 +2635,6 @@ def deallocate_room(allocation_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         success = room_allocation_service.deallocate_room(allocation_id)
         if not success:
@@ -3397,7 +2658,7 @@ def deallocate_room(allocation_id):
             'data': {
                 'code': 'DEALLOCATE_ROOM_ERROR',
                 'message': 'Failed to deallocate room',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3412,8 +2673,6 @@ def deallocate_room(allocation_id):
     summary='Get camp foods',
     description='Get all food items for a camp (Manager only)'
 )
-@token_required
-#@camp_owner_required()
 def get_camp_foods(camp_id):
     """Get all food items for camp"""
     try:
@@ -3436,7 +2695,7 @@ def get_camp_foods(camp_id):
             'data': {
                 'code': 'GET_FOODS_ERROR',
                 'message': 'Failed to retrieve food items',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3448,8 +2707,6 @@ def get_camp_foods(camp_id):
     summary='Create food item',
     description='Create a new food item for a camp'
 )
-@token_required
-#@camp_owner_required()
 def create_food(camp_id, json_data):
     """Create food item"""
     try:
@@ -3476,7 +2733,7 @@ def create_food(camp_id, json_data):
             'data': {
                 'code': 'CREATE_FOOD_ERROR',
                 'message': 'Failed to create food item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3487,7 +2744,6 @@ def create_food(camp_id, json_data):
     summary='Get food details',
     description='Get details of a specific food item'
 )
-@token_required
 def get_food(food_id):
     """Get food details"""
     try:
@@ -3501,10 +2757,6 @@ def get_food(food_id):
                 }
             }, 404
         
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
-        
         return {
             'data': food.to_dict()
         }, 200
@@ -3515,7 +2767,7 @@ def get_food(food_id):
             'data': {
                 'code': 'GET_FOOD_ERROR',
                 'message': 'Failed to retrieve food item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3527,7 +2779,6 @@ def get_food(food_id):
     summary='Update food item',
     description='Update food item details'
 )
-@token_required
 def update_food(food_id, json_data):
     """Update food item"""
     try:
@@ -3540,10 +2791,6 @@ def update_food(food_id, json_data):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         update_data = json_data['data']
         updated_food = food_service.update_food(food_id, update_data)
@@ -3566,7 +2813,7 @@ def update_food(food_id, json_data):
             'data': {
                 'code': 'UPDATE_FOOD_ERROR',
                 'message': 'Failed to update food item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3577,7 +2824,6 @@ def update_food(food_id, json_data):
     summary='Delete food item',
     description='Delete a food item'
 )
-@token_required
 def delete_food(food_id):
     """Delete food item"""
     try:
@@ -3590,10 +2836,6 @@ def delete_food(food_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         success = food_service.delete_food(food_id)
         if not success:
@@ -3625,42 +2867,16 @@ def delete_food(food_id):
             'data': {
                 'code': 'DELETE_FOOD_ERROR',
                 'message': 'Failed to delete food item',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.get('/<camp_id>/foods/stats')
-@camp_bp.output({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'array',
-            'items': {
-                'type': 'object',
-                'properties': {
-                    'id': {'type': 'string'},
-                    'name': {'type': 'string'},
-                    'quantity': {'type': 'integer'},
-                    'vendor': {'type': 'string'},
-                    'date': {'type': 'string'},
-                    'category': {'type': 'string'},
-                    'camp_id': {'type': 'string'},
-                    'allocated_quantity': {'type': 'integer'},
-                    'available_quantity': {'type': 'integer'},
-                    'created_at': {'type': 'string'},
-                    'updated_at': {'type': 'string'}
-                }
-            }
-        }
-    }
-})
 @camp_bp.doc(
     summary='Get food allocation statistics',
     description='Get food items with allocation statistics for a camp'
 )
-@token_required
-#@camp_owner_required()
 def get_food_stats(camp_id):
     """Get food allocation statistics for camp"""
     try:
@@ -3676,7 +2892,7 @@ def get_food_stats(camp_id):
             'data': {
                 'code': 'GET_FOOD_STATS_ERROR',
                 'message': 'Failed to retrieve food statistics',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3691,8 +2907,6 @@ def get_food_stats(camp_id):
     summary='Get camp food allocations',
     description='Get all food allocations for a camp (Manager only)'
 )
-@token_required
-# #@camp_owner_required()
 def get_camp_food_allocations(camp_id):
     """Get all food allocations for camp"""
     try:
@@ -3709,7 +2923,7 @@ def get_camp_food_allocations(camp_id):
             'data': {
                 'code': 'GET_FOOD_ALLOCATIONS_ERROR',
                 'message': 'Failed to retrieve food allocations',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3721,8 +2935,6 @@ def get_camp_food_allocations(camp_id):
     summary='Allocate food',
     description='Allocate food to a camper registration'
 )
-@token_required
-# #@camp_owner_required()
 def allocate_food(camp_id, json_data):
     """Allocate food to camper"""
     try:
@@ -3750,7 +2962,7 @@ def allocate_food(camp_id, json_data):
             'data': {
                 'code': 'ALLOCATE_FOOD_ERROR',
                 'message': str(e),
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3762,8 +2974,6 @@ def allocate_food(camp_id, json_data):
     summary='Bulk allocate food',
     description='Allocate food to multiple camper registrations'
 )
-@token_required
-#@camp_owner_required()
 def bulk_allocate_food(camp_id, json_data):
     """Bulk allocate food to multiple campers"""
     try:
@@ -3796,7 +3006,7 @@ def bulk_allocate_food(camp_id, json_data):
             'data': {
                 'code': 'BULK_ALLOCATE_FOOD_ERROR',
                 'message': 'Failed to bulk allocate food',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3807,7 +3017,6 @@ def bulk_allocate_food(camp_id, json_data):
     summary='Get food allocation details',
     description='Get details of a specific food allocation'
 )
-@token_required
 def get_food_allocation(allocation_id):
     """Get food allocation details"""
     try:
@@ -3821,10 +3030,6 @@ def get_food_allocation(allocation_id):
                 }
             }, 404
         
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
-        
         return {
             'data': allocation.to_dict()
         }, 200
@@ -3835,7 +3040,7 @@ def get_food_allocation(allocation_id):
             'data': {
                 'code': 'GET_FOOD_ALLOCATION_ERROR',
                 'message': 'Failed to retrieve food allocation',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3846,7 +3051,6 @@ def get_food_allocation(allocation_id):
     summary='Deallocate food',
     description='Remove food allocation for a camper'
 )
-@token_required
 def deallocate_food(allocation_id):
     """Deallocate food from camper"""
     try:
@@ -3859,10 +3063,6 @@ def deallocate_food(allocation_id):
                     'details': None
                 }
             }, 404
-        
-        # Check if user owns the camp
-        user = get_current_user()
-        # Add authorization check if needed
         
         success = food_allocation_service.deallocate_food(allocation_id)
         if not success:
@@ -3886,32 +3086,16 @@ def deallocate_food(allocation_id):
             'data': {
                 'code': 'DEALLOCATE_FOOD_ERROR',
                 'message': 'Failed to deallocate food',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.get('/<camp_id>/food-allocations/daily-summary')
-@camp_bp.output({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'date': {'type': 'string'},
-                'categories': {'type': 'object'},
-                'total_allocated': {'type': 'integer'},
-                'total_available': {'type': 'integer'}
-            }
-        }
-    }
-})
 @camp_bp.doc(
     summary='Get daily food allocation summary',
     description='Get daily food allocation summary for a camp'
 )
-@token_required
-#@camp_owner_required()
 def get_daily_food_summary(camp_id):
     """Get daily food allocation summary for camp"""
     try:
@@ -3935,7 +3119,7 @@ def get_daily_food_summary(camp_id):
             'data': {
                 'code': 'GET_DAILY_SUMMARY_ERROR',
                 'message': 'Failed to retrieve daily food summary',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3946,19 +3130,10 @@ def get_daily_food_summary(camp_id):
     summary='Get camper food allocations',
     description='Get all food allocations for a specific camper'
 )
-@token_required
 def get_camper_food_allocations(registration_id):
     """Get all food allocations for a specific camper"""
     try:
-        camp_id = request.args.get('camp_id')
-        if not camp_id:
-            return {
-                'data': {
-                    'code': 'MISSING_CAMP_ID',
-                    'message': 'Camp ID is required',
-                    'details': None
-                }
-            }, 400
+        camp_id = g.camp_id
         
         allocations = food_allocation_service.get_registration_allocations(registration_id, camp_id)
         
@@ -3972,7 +3147,7 @@ def get_camper_food_allocations(registration_id):
             'data': {
                 'code': 'GET_CAMPER_FOOD_ALLOCATIONS_ERROR',
                 'message': 'Failed to retrieve camper food allocations',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -3982,22 +3157,6 @@ def get_camper_food_allocations(registration_id):
 # =============================================================================
 
 @camp_bp.get('/registrations/<registration_id>/qr-code')
-@camp_bp.output({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'qr_code_base64': {'type': 'string'},
-                'qr_code_svg': {'type': 'string'},
-                'qr_code_html': {'type': 'string'},
-                'camper_id': {'type': 'string'},
-                'camper_code': {'type': 'string'},
-                'camper_name': {'type': 'string'}
-            }
-        }
-    }
-})
 @camp_bp.doc(
     summary='Generate QR code for camper',
     description='Generate QR code for a fully paid camper registration'
@@ -4070,97 +3229,34 @@ def generate_camper_qr_code(registration_id):
             'data': {
                 'code': 'QR_CODE_GENERATION_ERROR',
                 'message': 'Failed to generate QR code',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @camp_bp.post('/qr-code/decode')
-@camp_bp.input({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'qr_data': {'type': 'string', 'description': 'The QR code data string to decode'}
-            },
-            'required': ['qr_data']
-        }
-    },
-    'required': ['data']
-})
-@camp_bp.output({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'camper_id': {'type': 'string'},
-                'camper_code': {'type': 'string'},
-                'type': {'type': 'string'},
-                'registration': {'type': 'object'}
-            }
-        }
-    }
-})
+@camp_bp.input(QrDecodeRequestSchema)
 @camp_bp.doc(
     summary='Decode QR code data',
     description='Decode QR code data and return camper information'
 )
-@token_required
 def decode_qr_code(json_data):
     """Decode QR code data and return camper information"""
-    try:
-        from app.integrations.qr_service import qr_service
-        
-        qr_data = json_data['data']['qr_data']
-        
-        # Decode QR code data
-        decoded_data = qr_service.decode_camper_qr_data(qr_data)
-        
-        # Get registration information
-        registration = registration_service.get_registration_by_id(decoded_data['camper_id'])
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found for this QR code',
-                    'details': None
-                }
-            }, 404
-        
-        # Return decoded data with registration info
-        registration_data = registration.to_dict(include_payments=True)
-        registration_data["church"] = registration.church.to_dict(
-            for_api=False, include_registrations=False
-        )
-        
-        return {
-            'data': {
-                'camper_id': decoded_data['camper_id'],
-                'camper_code': decoded_data['camper_code'],
-                'type': decoded_data['type'],
-                'registration': registration_data
-            }
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'INVALID_QR_CODE',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Decode QR code error: {str(e)}")
-        return {
-            'data': {
-                'code': 'QR_CODE_DECODE_ERROR',
-                'message': 'Failed to decode QR code',
-                'details': {'error': str(e)}
-            }
-        }, 500
+    member_of = [camp.id for camp in camp_service.get_user_camps(str(get_current_user().id))]
+    registration = camper_from_text(json_data['data']['qr_data'], member_of)
+    if registration is None:
+        raise NotFoundError('No camper in your camps matches that code')
+    require_camp_access(registration.camp_id, allow(*CAMPER_READERS))
+    record = registration.to_dict(include_payments=True)
+    record['church'] = registration.church.to_dict()
+    return {
+        'data': {
+            'camper_id': registration.id,
+            'camper_code': registration.camper_code,
+            'type': 'camper_identification',
+            'registration': record
+        }
+    }, 200
 
 
 # =============================================================================
@@ -4172,108 +3268,19 @@ def decode_qr_code(json_data):
 @camp_bp.output(SuccessMessageWrapperSchema)
 @camp_bp.doc(
     summary='Send camper QR code email',
-    description='Queues an email to the camper with their QR code using the existing HTML template. Requires registration to be fully paid.'
+    description='Emails the camper card to the address on the registration, and nowhere else.'
 )
-@token_required
 def email_qr_code(json_data):
     """Send QR code email to a camper (queues async send)"""
-    try:
-        # Get registration
-        registration = registration_service.get_registration_by_camper_code(json_data['camperCode'])
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-
-        # Ensure camper is fully paid before sending QR
-        # if not registration.is_fully_paid():
-        #     return {
-        #         'data': {
-        #             'code': 'PAYMENT_INCOMPLETE',
-        #             'message': 'QR code email is only available for fully paid registrations',
-        #             'details': {
-        #                 'outstanding_balance': float(registration.get_outstanding_balance()),
-        #                 'total_amount': float(registration.total_amount),
-        #                 'total_paid': registration.get_total_payments()
-        #             }
-        #         }
-        #     }, 400
-
-        # Determine recipient
-        req_data = json_data
-        to = req_data.get('to')
-        recipients = [to] if to else ([registration.email] if registration.email else [])
-        if not recipients:
-            return {
-                'data': {
-                    'code': 'MISSING_EMAIL',
-                    'message': 'No recipient email provided and registration has no email',
-                    'details': None
-                }
-            }, 400
-
-        # Build email content
-        from app.integrations.mailer import mailer
-        from app.integrations.qr_service import qr_service
-        from app.integrations.threading_utils import threaded_service, send_email_threaded
-
-        camp_name = registration.camp.name
-        camper_name = f"{registration.surname} {registration.last_name}"
-
-        # Generate QR in HTML (for embedding) and Base64 (for optional attachment)
-
-        template_context = {
-            'camp_name': camp_name,
-            'camper_name': camper_name,
-            'camper_code': registration.camper_code,
-            'camp_start_date': registration.camp.start_date.strftime('%B %d, %Y'),
-            'qr_code_cid': f"qr_{registration.camper_code}.png",
-            'support_email': 'support@wedidtech.com'
-        }
-
-        html_content = mailer.generate_email_text('qr-code.html', template_context)
-        subject = req_data.get('subject') or f"Your QR Code - {camp_name}"
-
-        # Optional PNG attachment
-        attachments = None
-        if req_data.get('qrBase64', False):
-            attachments = [{
-                'filename': f"qr_{registration.camper_code}.png",
-                'fileblob': json_data['qrBase64'],
-                'mimetype': 'image/png'
-            }]
-
-        # Queue email send on background thread
-        threaded_service.execute_in_thread(
-            send_email_threaded,
-            mailer,
-            recipients,
-            subject,
-            html_content,
-            None,
-            True,
-            attachments
-        )
-
-        return {
-            'data': {
-                'message': 'QR code email queued for delivery'
-            }
-        }, 200
-
-    except Exception as e:
-        current_app.logger.error(f"Email QR code error: {str(e)}")
-        return {
-            'data': {
-                'code': 'EMAIL_QR_ERROR',
-                'message': 'Failed to send QR code email',
-                'details': {'error': str(e)}
-            }
-        }, 500
+    member_of = [camp.id for camp in camp_service.get_user_camps(str(get_current_user().id))]
+    registration = camper_from_text(json_data['camperCode'], member_of)
+    if registration is None:
+        raise NotFoundError('Registration not found')
+    require_camp_access(registration.camp_id, allow('registrations'))
+    if not registration.email:
+        raise ValidationError('This camper has no email address')
+    send_qr_card(registration, json_data['qrBase64'])
+    return {'data': {'message': 'QR code email queued for delivery'}}, 200
 
 
 # =============================================================================
@@ -4287,7 +3294,7 @@ def bad_request(error):
         'data': {
             'code': 'BAD_REQUEST',
             'message': 'Bad request',
-            'details': {'error': str(error)}
+            'details': None
         }
     }, 400
 

@@ -28,8 +28,8 @@ class QRCodeService:
             if not frontend_url.endswith('/'):
                 frontend_url += '/'
             
-            # Generate the URL: FRONTEND_URL/{camper_id}/qrcode
-            qr_url = f"{frontend_url}{camper_id}/qrcode"
+            # Generate the URL: FRONTEND_URL/{camper_id}/qr-code
+            qr_url = f"{frontend_url}{camper_id}/qr-code"
             
             return qr_url
             
@@ -125,37 +125,6 @@ class QRCodeService:
             current_app.logger.error(f"Error generating camper QR code: {str(e)}")
             raise Exception("Failed to generate camper QR code")
     
-    def decode_camper_qr_data(self, qr_data_str: str) -> dict:
-        """
-        Decode QR code data back to camper information
-        
-        Args:
-            qr_data_str: The JSON string from QR code
-            
-        Returns:
-            Dictionary containing camper information
-        """
-        try:
-            data = json.loads(qr_data_str)
-            
-            # Validate required fields
-            required_fields = ['camper_id', 'camper_code', 'type']
-            for field in required_fields:
-                if field not in data:
-                    raise ValueError(f"Missing required field: {field}")
-            
-            # Validate type
-            if data['type'] != 'camper_identification':
-                raise ValueError("Invalid QR code type")
-            
-            return data
-            
-        except json.JSONDecodeError:
-            raise ValueError("Invalid QR code data format")
-        except Exception as e:
-            current_app.logger.error(f"Error decoding QR code data: {str(e)}")
-            raise ValueError("Failed to decode QR code data")
-
 
 # Create singleton instance
 qr_service = QRCodeService()

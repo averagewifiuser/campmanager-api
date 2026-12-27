@@ -3,11 +3,11 @@ from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime, timezone
 from decimal import Decimal
-import random
+import secrets
 import string
 from app.user.models import User
-from app.cache import cached, invalidate_registration_form_cache
 
+from .money import add_entry
 from .models import (
     Camp,
     CampWorker,
@@ -17,12 +17,12 @@ from .models import (
     RegistrationLink,
     Registration,
     Payment,
-    Financial,
     Inventory,
     Pledge,
     Room,
     RoomAllocation,
     db,
+    price_for,
 )
 
 
@@ -110,7 +110,7 @@ class CampService:
             )
 
             db.session.add(new_camp)
-            db.session.commit()
+            db.session.flush()
 
             camp_worker = CampWorker(
                 user_id=camp_data["camp_manager_id"],
@@ -262,7 +262,7 @@ class CampService:
                 (total_registrations / camp.capacity * 100) if camp.capacity > 0 else 0
             )
 
-            payments = Payment.query.filter_by(camp_id=camp_id).all()
+            payments = Payment.query.filter_by(camp_id=camp_id, is_void=False).all()
             total_revenue = sum(float(payment.amount) for payment in payments)
 
             return {
@@ -370,8 +370,6 @@ class ChurchService:
             db.session.add(new_church)
             db.session.commit()
 
-            # Invalidate registration form cache for this camp
-            invalidate_registration_form_cache(church_data['camp_id'])
 
             current_app.logger.info(
                 f"New church created: {new_church.name} for camp {church_data['camp_id']}"
@@ -550,8 +548,6 @@ class CategoryService:
             db.session.add(new_category)
             db.session.commit()
 
-            # Invalidate registration form cache for this camp
-            invalidate_registration_form_cache(category_data['camp_id'])
 
             current_app.logger.info(
                 f"New category created: {new_category.name} for camp {category_data['camp_id']}"
@@ -757,8 +753,6 @@ class CustomFieldService:
             db.session.add(new_field)
             db.session.commit()
 
-            # Invalidate registration form cache for this camp
-            invalidate_registration_form_cache(field_data['camp_id'])
 
             current_app.logger.info(
                 f"New custom field created: {new_field.field_name} for camp {field_data['camp_id']}"
@@ -1113,13 +1107,12 @@ class RegistrationService:
             )
             return None
 
-    @cached(timeout=30, key_prefix='camp_registrations')  # Cache for 30 seconds
     def get_camp_registrations(self, camp_id: str, **kwargs) -> List[Registration]:
         """Get all registrations for a camp"""
         try:
             registrations = Registration.query.filter_by(camp_id=camp_id)
-            if kwargs.get("checked_in"):
-                registrations = registrations.filter_by(checked_in=True)
+            if kwargs.get("checked_in") is not None:
+                registrations = registrations.filter_by(has_checked_in=kwargs["checked_in"])
             if kwargs.get("church_id"):
                 registrations = registrations.filter_by(church_id=kwargs["church_id"])
             if kwargs.get("category_id"):
@@ -1134,11 +1127,10 @@ class RegistrationService:
             )
             return []
 
-    @cached(timeout=60, key_prefix='registration_form')  # Cache for 10 minutes
     def get_registration_form(
         self, camp_id: str, link_token: str = None
     ) -> Optional[Dict[str, Any]]:
-        """Get registration form structure with caching"""
+        """Get registration form structure"""
         try:
             current_app.logger.info(f"Fetching registration form for camp_id: {camp_id}, link_token: {link_token}")
             
@@ -1280,8 +1272,7 @@ class RegistrationService:
                 
                 if existing_registration:
                     raise ValueError(
-                        f"A registration already exists for this email ({email}) and phone number ({phone_number}) combination for this camp. "
-                        f"Existing registration: {existing_registration.surname} {existing_registration.last_name}"
+                        "Someone is already registered with this email and phone number for this camp"
                     )
 
             # If using registration link, validate category is allowed
@@ -1298,25 +1289,8 @@ class RegistrationService:
                         "Selected category is not allowed for this registration link"
                     )
 
-            # Calculate total amount
-            base_fee = float(camp.base_fee)
-            total_amount = base_fee
-
-            if category.discount_amount and category.discount_amount > 0:
-                total_amount = max(0, base_fee - float(category.discount_amount))
-            elif category.discount_percentage and category.discount_percentage > 0:
-                discount = base_fee * (float(category.discount_percentage) / 100)
-                total_amount = max(0, base_fee - discount)
-
-            # exiting camp codes
-            campers: List[Registration] = Registration.query.filter_by(
-                camp_id=camp.id
-            ).all()
-            existing_codes = [
-                camper.to_dict(for_api=True)["camper_code"] for camper in campers
-            ]
-
-            camper_code = self._make_code(existing_codes)
+            total_amount = price_for(camp, category)
+            camper_code = self._new_camper_code()
 
             # Create registration
             new_registration = Registration(
@@ -1342,7 +1316,7 @@ class RegistrationService:
                 custom_field_responses=registration_data.get(
                     "custom_field_responses", {}
                 ),
-                total_amount=Decimal(str(total_amount)),
+                total_amount=total_amount,
                 registration_link_id=(
                     registration_link.id if registration_link else None
                 ),
@@ -1375,18 +1349,14 @@ class RegistrationService:
                 f"Unexpected error in create_registration: {str(e)}"
             )
 
-    def _make_code(self, existing_codes: List[str]) -> str:
-        import string
-        import random
-
-        letters = "".join(random.choices(string.ascii_uppercase, k=3))
-        numbers = "".join(random.choices(string.digits, k=3))
-        code = f"{letters}{numbers}"
-
-        if code in existing_codes:
-            return self._make_code(existing_codes)
-
-        return code
+    def _new_camper_code(self) -> str:
+        """Three letters and three digits, not used by any camper in any camp."""
+        while True:
+            letters = "".join(secrets.choice(string.ascii_uppercase) for _ in range(3))
+            digits = "".join(secrets.choice(string.digits) for _ in range(3))
+            code = f"{letters}{digits}"
+            if not Registration.query.filter_by(camper_code=code).first():
+                return code
 
     def update_registration(
         self, registration_id: str, update_data: Dict[str, Any]
@@ -1415,23 +1385,7 @@ class RegistrationService:
 
                 # Recalculate total amount if category changed
                 if str(category.id) != str(registration.category_id):
-                    base_fee = float(registration.camp.base_fee)
-                    total_amount = base_fee
-
-                    if category.discount_amount and category.discount_amount > 0:
-                        total_amount = max(
-                            0, base_fee - float(category.discount_amount)
-                        )
-                    elif (
-                        category.discount_percentage
-                        and category.discount_percentage > 0
-                    ):
-                        discount = base_fee * (
-                            float(category.discount_percentage) / 100
-                        )
-                        total_amount = max(0, base_fee - discount)
-
-                    registration.total_amount = Decimal(str(total_amount))
+                    registration.total_amount = price_for(registration.camp, category)
 
             # Validate age if being updated
             if "age" in update_data and update_data["age"] is not None:
@@ -1444,6 +1398,7 @@ class RegistrationService:
                 "middle_name",
                 "last_name",
                 "age",
+                "sex",
                 "email",
                 "phone_number",
                 "emergency_contact_name",
@@ -1451,8 +1406,6 @@ class RegistrationService:
                 "church_id",
                 "category_id",
                 "custom_field_responses",
-                "has_paid",
-                "has_checked_in",
             ]
 
             for field in updatable_fields:
@@ -1617,772 +1570,6 @@ class RegistrationService:
                 f"Database error in get_registration_by_camper_code: {str(e)}"
             )
             return None
-
-    def generate_otp(self) -> str:
-        """Generate a 6-digit OTP code"""
-        return "".join(random.choices(string.digits, k=6))
-
-    def request_otp(self, camper_code: str) -> Optional[Dict[str, Any]]:
-        """Request OTP for a camper using their camper code"""
-        try:
-            # Find registration by camper code
-            registration = self.get_registration_by_camper_code(camper_code)
-            if not registration:
-                raise ValueError("Invalid camper code")
-
-            # Generate OTP
-            otp_code = self.generate_otp()
-
-            # Update registration with OTP
-            registration.otp_code = otp_code
-            registration.otp_requested = True
-
-            db.session.commit()
-
-            current_app.logger.info(
-                f"OTP requested for camper: {registration.surname} {registration.last_name} ({camper_code})"
-            )
-
-            return {
-                "registration_id": str(registration.id),
-                "camper_code": camper_code,
-                "otp_code": otp_code,
-                "phone_number": registration.phone_number,
-                "email": registration.email,
-                "camper_name": f"{registration.surname} {registration.last_name}",
-            }
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in request_otp: {str(e)}")
-            raise Exception("Failed to request OTP due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in request_otp: {str(e)}")
-            raise Exception("Failed to request OTP")
-
-    def verify_otp(self, camper_code: str, otp_code: str) -> Optional[Dict[str, Any]]:
-        """Verify OTP for a camper and return registration data with payments"""
-        try:
-            # Find registration by camper code
-            registration = self.get_registration_by_camper_code(camper_code)
-            if not registration:
-                raise ValueError("Invalid camper code")
-
-            # Check if OTP was requested
-            if not registration.otp_requested:
-                raise ValueError("OTP not requested for this camper")
-
-            # Verify OTP
-            if registration.otp_code != otp_code:
-                raise ValueError("Invalid OTP code")
-
-            # Clear OTP after successful verification
-            registration.otp_code = None
-            registration.otp_requested = False
-
-            db.session.commit()
-
-            # Get registration data with payments
-            registration_data = registration.to_dict(
-                for_api=True, include_payments=True
-            )
-
-            # Add camp information
-            # registration_data['camp'] = registration.camp.to_dict(for_api=True)
-            registration_data["church"] = registration.church.to_dict(
-                for_api=False, include_registrations=False
-            )
-            # registration_data['category'] = registration.category.to_dict(for_api=True)
-
-            current_app.logger.info(
-                f"OTP verified successfully for camper: {registration.surname} {registration.last_name} ({camper_code})"
-            )
-
-            return registration_data
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in verify_otp: {str(e)}")
-            raise Exception("Failed to verify OTP due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in verify_otp: {str(e)}")
-            raise Exception("Failed to verify OTP")
-
-
-class PaymentService:
-    """Service class for payment-related business logic"""
-
-    def get_payments_by_camp(self, camp_id: str) -> List[Payment]:
-        """Get all payments for a specific camp"""
-        try:
-            payments = Payment.query.filter_by(camp_id=camp_id).all()
-            payments = [payment.to_dict() for payment in payments]
-            for payment in payments:
-                payment['recorded_by'] = User.query.get(payment['recorded_by']).full_name
-            return payments
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Database error in get_payments_by_camp: {str(e)}"
-            )
-            raise Exception("Failed to get payments due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in get_payments_by_camp: {str(e)}"
-            )
-            raise Exception("Failed to get payments")
-
-    def get_payment_by_id(self, payment_id: str) -> Optional[Payment]:
-        """Get a specific payment by ID"""
-        try:
-            payment = Payment.query.get(payment_id)
-            return payment
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in get_payment_by_id: {str(e)}")
-            raise Exception("Failed to get payment due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in get_payment_by_id: {str(e)}")
-            raise Exception("Failed to get payment")
-
-    def update_payment(
-        self, payment_id: str, payment_data: Dict[str, Any]
-    ) -> Optional[Payment]:
-        """Update a specific payment by ID"""
-        try:
-            payment = Payment.query.get(payment_id)
-            if not payment:
-                return None
-
-            # Update payment fields
-            for field in payment_data:
-                setattr(payment, field, payment_data[field])
-
-            db.session.commit()
-
-            return payment
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in update_payment: {str(e)}")
-            raise Exception("Failed to update payment due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in update_payment: {str(e)}")
-            raise Exception("Failed to update payment")
-
-    def create_payment(self, payment_data: Dict[str, Any], user_id=None) -> Optional[Payment]:
-        """Create a new payment with smart allocation logic"""
-        try:
-            # Validate required fields
-            required_fields = [
-                "amount",
-                "payment_channel",
-                "recorded_by",
-                "registration_ids",
-                "payment_metadata",
-            ]
-            for field in required_fields:
-                if field not in payment_data:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Get all registrations
-            registrations = []
-            for registration_id in payment_data["registration_ids"]:
-                registration = Registration.query.get(registration_id)
-                if registration:
-                    registrations.append(registration)
-
-            if not registrations:
-                raise ValueError("No valid registrations found")
-
-            # Calculate outstanding balances for each registration
-            registration_balances = []
-            for registration in registrations:
-                outstanding_balance = registration.get_outstanding_balance()
-                registration_balances.append({
-                    'registration': registration,
-                    'outstanding_balance': outstanding_balance
-                })
-
-            # Check if all campers owe the same amount
-            outstanding_amounts = [rb['outstanding_balance'] for rb in registration_balances]
-            all_owe_same_amount = len(set(outstanding_amounts)) == 1
-
-            # Generate financial reference
-            financials_number = Financial.query.count()
-            financials_referencee = FinancialService().generate_financial_reference(
-                financials_number
-            )
-
-            # Create main financial record
-            financial = Financial(
-                camp_id=payment_data["camp_id"],
-                amount=payment_data["amount"],
-                received_by=payment_data["recorded_by"],
-                transaction_type="income",
-                transaction_category="camp_payment",
-                description="Payment for camp registration",
-                reference_number=financials_referencee,
-                payment_method=payment_data["payment_channel"],
-                recorded_by=payment_data["recorded_by"],
-                approved_by=payment_data["recorded_by"],
-            )
-            db.session.add(financial)
-
-            remaining_payment_amount = float(payment_data["amount"])
-            payments_created = []
-
-            if all_owe_same_amount and outstanding_amounts[0] > 0:
-                # All campers owe the same amount - split equally and pay from least to largest balance
-                amount_per_registration = remaining_payment_amount / len(registrations)
-                
-                # Sort registrations by current balance (least to largest)
-                # Get current total payments for each registration to determine current balance
-                registration_balances_with_current = []
-                for rb in registration_balances:
-                    current_total_paid = rb['registration'].get_total_payments()
-                    registration_balances_with_current.append({
-                        'registration': rb['registration'],
-                        'outstanding_balance': rb['outstanding_balance'],
-                        'current_total_paid': current_total_paid
-                    })
-                
-                # Sort by current total paid (ascending) - least paid first
-                registration_balances_with_current.sort(key=lambda x: x['current_total_paid'])
-                
-                for rb in registration_balances_with_current:
-                    if remaining_payment_amount <= 0:
-                        break
-                        
-                    registration = rb['registration']
-                    payment_amount = min(amount_per_registration, remaining_payment_amount, rb['outstanding_balance'])
-                    
-                    if payment_amount > 0:
-                        payment = Payment(
-                            camp_id=payment_data["camp_id"],
-                            amount=payment_amount,
-                            payment_channel=payment_data["payment_channel"],
-                            recorded_by=payment_data["recorded_by"],
-                            payment_reference=financials_referencee,
-                            payment_metadata=user_id or payment_data["payment_metadata"],
-                        )
-                        db.session.add(payment)
-                        payment.registrations.append(registration)
-                        payments_created.append(payment)
-                        
-                        remaining_payment_amount -= payment_amount
-                        
-                        # Update payment status
-                        registration.has_paid = registration.is_fully_paid()
-                        
-                        # Send notification
-                        self._send_payment_notification(registration, payment_amount)
-
-            else:
-                # Different amounts owed - distribute proportionally or handle differently
-                # For now, let's use the original equal split logic
-                amount_per_registration = remaining_payment_amount / len(registrations)
-                
-                for registration in registrations:
-                    if remaining_payment_amount <= 0:
-                        break
-                        
-                    outstanding_balance = registration.get_outstanding_balance()
-                    payment_amount = min(amount_per_registration, remaining_payment_amount, outstanding_balance)
-                    
-                    if payment_amount > 0:
-                        payment = Payment(
-                            camp_id=payment_data["camp_id"],
-                            amount=payment_amount,
-                            payment_channel=payment_data["payment_channel"],
-                            recorded_by=payment_data["recorded_by"],
-                            payment_reference=financials_referencee,
-                            payment_metadata=payment_data["payment_metadata"],
-                        )
-                        db.session.add(payment)
-                        payment.registrations.append(registration)
-                        payments_created.append(payment)
-                        
-                        remaining_payment_amount -= payment_amount
-                        
-                        # Update payment status
-                        registration.has_paid = registration.is_fully_paid()
-                        
-                        # Send notification
-                        self._send_payment_notification(registration, payment_amount)
-
-            # Handle overflow - create new financial record if there's leftover money
-            if remaining_payment_amount > 0.01:  # Using small threshold to handle floating point precision
-                overflow_financial = Financial(
-                    camp_id=payment_data["camp_id"],
-                    amount=remaining_payment_amount,
-                    received_by=payment_data["recorded_by"],
-                    transaction_type="income",
-                    transaction_category="camp_payment",
-                    description=f"Overflow of Camp payment for ref {financials_referencee}",
-                    reference_number=FinancialService().generate_financial_reference(
-                        Financial.query.filter_by(camp_id=payment_data["camp_id"]).count() + random.randint(100, 999) + random.randint(100, 999) + random.randint(100, 999)
-                    ),
-                    payment_method=payment_data["payment_channel"],
-                    recorded_by=payment_data["recorded_by"],
-                    approved_by=payment_data["recorded_by"],
-                )
-                db.session.add(overflow_financial)
-                
-                current_app.logger.info(
-                    f"Created overflow financial record: {remaining_payment_amount} for reference {financials_referencee}"
-                )
-
-            db.session.commit()
-
-            # Return the first payment created, or create a dummy one if none were created
-            if payments_created:
-                payments_created = [payment.to_dict() for payment in payments_created]
-                for payment in payments_created:
-                    payment['recorded_by'] = User.query.get(payment['recorded_by']).full_name
-                return payments_created
-            else:
-                # This shouldn't happen in normal cases, but just in case
-                return None
-
-        except ValueError as e:
-            raise Exception(f"Failed to create payment due to validation error: {str(e)}")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_payment: {str(e)}")
-            raise Exception("Failed to create payment due to database error")
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_payment: {str(e)}")
-            raise Exception("Failed to create payment due to database error")
-
-    def generate_payment_reference(self, payments_number: int) -> str:
-        """Generate a random payment reference"""
-        payments_number += 1
-        random_caps = ''.join(random.choices(string.ascii_uppercase, k=5))
-        return f"{random_caps}-{payments_number:05d}"
-
-    def _send_payment_notification(
-        self, registration: Registration, amount_received: float
-    ) -> None:
-        """Send payment notification to camper via SMS and email using threads"""
-        try:
-            from app.integrations.sms import sms
-            from app.integrations.mailer import mailer
-            from app.integrations.qr_service import qr_service
-            from app.integrations.threading_utils import threaded_service, send_sms_threaded, send_email_threaded
-
-            # Calculate current balance
-            outstanding_balance = registration.get_outstanding_balance()
-            is_fully_paid = outstanding_balance <= 0
-
-            # Create notification message
-            camper_name = f"{registration.surname} {registration.last_name}"
-            camp_name = registration.camp.name
-
-            # SMS message
-            if is_fully_paid:
-                sms_message = (
-                    f"🎉 Hi {camper_name}! Payment complete for {camp_name}! "
-                    f"You're fully paid (GHS {amount_received:.2f}). "
-                    f"Check your email for your QR code. Camper Code: {registration.camper_code}. "
-                    f"See you at camp!"
-                )
-            else:
-                sms_message = (
-                    f"Hi {camper_name}! We've received your payment of GHS {amount_received:.2f} "
-                    f"for {camp_name}. Your outstanding balance is GHS {outstanding_balance:.2f}. "
-                    f"See you at camp!"
-                )
-
-            # Send SMS notification in thread
-            if registration.phone_number:
-                threaded_service.execute_in_thread(
-                    send_sms_threaded, 
-                    sms, 
-                    registration.phone_number, 
-                    sms_message
-                )
-
-            # Send email notification in thread
-            if registration.email:
-                recipients = [registration.email]
-                
-                if is_fully_paid:
-                    # Send QR code email for fully paid campers
-                    try:
-                        # Generate QR code
-                        qr_code_html = qr_service.generate_camper_qr_code(
-                            str(registration.id), 
-                            registration.camper_code, 
-                            'html'
-                        )
-                        
-                        # Prepare template context
-                        template_context = {
-                            'camp_name': camp_name,
-                            'camper_name': camper_name,
-                            'camper_code': registration.camper_code,
-                            'total_amount': f"{float(registration.total_amount):.2f}",
-                            'camp_start_date': registration.camp.start_date.strftime('%B %d, %Y'),
-                            'camp_end_date': registration.camp.end_date.strftime('%B %d, %Y'),
-                            'camp_location': registration.camp.location,
-                            'qr_code_html': qr_code_html,
-                            'support_email': 'support@wedidtech.com'
-                        }
-                        
-                        # Generate HTML email content
-                        html_content = mailer.generate_email_text('qr-code-email.html', template_context)
-                        
-                        # Send QR code email in thread
-                        email_subject = f"🎉 Payment Complete + QR Code - {camp_name}"
-                        threaded_service.execute_in_thread(
-                            send_email_threaded,
-                            mailer,
-                            recipients,
-                            email_subject,
-                            html_content,
-                            None,
-                            True
-                        )
-                        
-                    except Exception as qr_error:
-                        current_app.logger.error(f"Failed to prepare QR code email: {str(qr_error)}")
-                        # Fallback to regular payment email
-                        self._send_regular_payment_email_threaded(registration, amount_received, outstanding_balance, recipients, camp_name, camper_name)
-                else:
-                    # Send regular payment notification email
-                    self._send_regular_payment_email_threaded(registration, amount_received, outstanding_balance, recipients, camp_name, camper_name)
-
-        except Exception as e:
-            current_app.logger.error(f"Error in _send_payment_notification: {str(e)}")
-            # Don't raise the exception to avoid breaking the payment creation process
-
-    def _send_regular_payment_email_threaded(self, registration: Registration, amount_received: float, outstanding_balance: float, recipients: list, camp_name: str, camper_name: str) -> None:
-        """Send regular payment notification email in thread"""
-        try:
-            from app.integrations.mailer import mailer
-            from app.integrations.threading_utils import threaded_service, send_email_threaded
-            
-            email_subject = f"Payment Received - {camp_name}"
-            email_message = f"""
-Dear {camper_name},
-
-We're excited to confirm that we've received your payment of GHS {amount_received:.2f} for {camp_name}!
-
-Payment Details:
-- Amount Received: GHS {amount_received:.2f}
-- Outstanding Balance: GHS {outstanding_balance:.2f}
-- Camp: {camp_name}
-- Camper Code: {registration.camper_code}
-
-{"You're all set! Your registration is fully paid." if outstanding_balance <= 0 else f"Outstanding Balance: GHS {outstanding_balance:.2f}"}
-
-We can't wait to see you at camp!
-
-Best regards,
-The Camp Management Team
-            """
-
-            threaded_service.execute_in_thread(
-                send_email_threaded,
-                mailer,
-                recipients,
-                email_subject,
-                email_message,
-                None,
-                False
-            )
-        except Exception as e:
-            current_app.logger.error(f"Failed to send regular payment email: {str(e)}")
-
-
-class FinancialService:  #
-    """Service class for financial-related business logic"""
-
-    def get_financial_by_id(self, financial_id: str) -> Optional[Financial]:
-        """Get financial record by ID"""
-        try:
-            financial = Financial.query.filter_by(id=financial_id, is_deleted=False).first()
-            if not financial:
-                return None
-            # Resolve user names for received_by and recorded_by (if stored as IDs)
-            try:
-                user = User.query.get(financial.received_by)
-                financial.received_by = user.full_name if user else financial.received_by
-            except Exception:
-                pass
-            if getattr(financial, "recorded_by", None):
-                try:
-                    recorder = User.query.get(financial.recorded_by)
-                    financial.recorded_by = recorder.full_name if recorder else financial.recorded_by
-                except Exception:
-                    pass
-            return financial
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_financial_by_id: {str(e)}")
-            return None
-
-    def create_financial(
-        self, financial_data: Dict[str, Any], camp_id: str
-    ) -> Optional[Financial]:
-        """Create a new financial record"""
-        try:
-            # Validate required fields
-            required_fields = [
-                "amount",
-                "received_by",
-                "transaction_type",
-                "transaction_category",
-                "date",
-                "description",
-                "payment_method",
-            ]
-            for field in required_fields:
-                if field not in financial_data or financial_data[field] is None:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Validate transaction type
-            valid_transaction_types = ["income", "expense"]
-            if financial_data["transaction_type"] not in valid_transaction_types:
-                raise ValueError(
-                    f"Invalid transaction type. Must be one of: {', '.join(valid_transaction_types)}"
-                )
-
-            # Validate transaction category
-            valid_categories = [
-                "offering",
-                "sales",
-                "donation",
-                "camp_payment",
-                "camp_expense",
-                "other",
-                "pledge",
-            ]
-            if financial_data["transaction_category"] not in valid_categories:
-                raise ValueError(
-                    f"Invalid transaction category. Must be one of: {', '.join(valid_categories)}"
-                )
-
-            # Validate payment method
-            valid_payment_methods = [
-                "cash",
-                "check",
-                "momo",
-                "bank_transfer",
-                "card",
-                "other",
-            ]
-            if financial_data["payment_method"] not in valid_payment_methods:
-                raise ValueError(
-                    f"Invalid payment method. Must be one of: {', '.join(valid_payment_methods)}"
-                )
-
-            # Validate amount
-            if float(financial_data["amount"]) <= 0:
-                raise ValueError("Amount must be greater than 0")
-
-            financials_number = Financial.query.filter_by(camp_id=camp_id).count()
-            financial_data["reference_number"] = self.generate_financial_reference(
-                financials_number
-            )
-            financial_data["is_deleted"] = False
-            financial_data["camp_id"] = camp_id
-
-            # Convert date string to datetime if needed
-            if isinstance(financial_data["date"], str):
-                financial_data["date"] = datetime.fromisoformat(financial_data["date"])
-
-            financial = Financial(**financial_data)
-
-            db.session.add(financial)
-            db.session.commit()
-
-            current_app.logger.info(
-                f"New financial record created: {financial.transaction_type} - {financial.description} for camp {camp_id}"
-            )
-            return financial
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_financial: {str(e)}")
-            raise Exception("Failed to create financial record due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in create_financial: {str(e)}")
-            raise Exception("Failed to create financial record")
-
-    def get_financials_by_camp(self, camp_id: str) -> List[Financial]:
-        """Get all financial records for a camp"""
-        try:
-            financials = (
-                Financial.query.filter_by(camp_id=camp_id, is_deleted=False)
-                .order_by(Financial.date.desc())
-                .all()
-            )
-            financials = [financial.to_dict() for financial in financials]
-            for financial in financials:
-                user = User.query.get(financial['received_by']) if financial['received_by'] else None 
-                financial['received_by'] = (
-                    user.full_name if user else financial['received_by']
-                )
-                recorder = User.query.get(financial['recorded_by']) if financial['recorded_by'] else None
-                financial['recorded_by'] = (
-                    recorder.full_name if recorder else financial['recorded_by']
-                )
-            return financials
-        except SQLAlchemyError as e:
-            current_app.logger.error(
-                f"Database error in get_financials_by_camp: {str(e)}"
-            )
-            raise Exception("Failed to get financial records due to database error")
-        except Exception as e:
-            current_app.logger.error(
-                f"Unexpected error in get_financials_by_camp: {str(e)}"
-            )
-            raise Exception("Failed to get financial records")
-
-    def update_financial(
-        self, financial_id: str, update_data: Dict[str, Any]
-    ) -> Optional[Financial]:
-        """Update financial record information"""
-        try:
-            financial = self.get_financial_by_id(financial_id)
-            if not financial:
-                return None
-
-            # Validate transaction type if being updated
-            if "transaction_type" in update_data:
-                valid_transaction_types = ["income", "expense"]
-                if update_data["transaction_type"] not in valid_transaction_types:
-                    raise ValueError(
-                        f"Invalid transaction type. Must be one of: {', '.join(valid_transaction_types)}"
-                    )
-
-            # Validate transaction category if being updated
-            if "transaction_category" in update_data:
-                valid_categories = [
-                    "offering",
-                    "sales",
-                    "donation",
-                    "camp_payment",
-                    "camp_expense",
-                    "other",
-                ]
-                if update_data["transaction_category"] not in valid_categories:
-                    raise ValueError(
-                        f"Invalid transaction category. Must be one of: {', '.join(valid_categories)}"
-                    )
-
-            # Validate payment method if being updated
-            if "payment_method" in update_data:
-                valid_payment_methods = [
-                    "cash",
-                    "check",
-                    "momo",
-                    "bank_transfer",
-                    "card",
-                    "other",
-                ]
-                if update_data["payment_method"] not in valid_payment_methods:
-                    raise ValueError(
-                        f"Invalid payment method. Must be one of: {', '.join(valid_payment_methods)}"
-                    )
-
-            # Validate amount if being updated
-            if "amount" in update_data and update_data["amount"] is not None:
-                if float(update_data["amount"]) <= 0:
-                    raise ValueError("Amount must be greater than 0")
-
-            # Update fields
-            updatable_fields = [
-                "amount",
-                "received_by",
-                "transaction_type",
-                "transaction_category",
-                "date",
-                "description",
-                "payment_method",
-                "approved_by",
-            ]
-
-            for field in updatable_fields:
-                if field in update_data:
-                    if field == "date" and update_data[field] is not None:
-                        # Convert date string to datetime if needed
-                        date_val = update_data[field]
-                        if isinstance(date_val, str):
-                            date_val = datetime.fromisoformat(date_val)
-                        setattr(financial, field, date_val)
-                    elif field == "amount" and update_data[field] is not None:
-                        setattr(financial, field, Decimal(str(update_data[field])))
-                    else:
-                        if update_data[field] is not None:
-                            value = (
-                                update_data[field].strip()
-                                if isinstance(update_data[field], str)
-                                else update_data[field]
-                            )
-                            setattr(financial, field, value)
-
-            db.session.commit()
-
-            current_app.logger.info(
-                f"Financial record updated: {financial.description}"
-            )
-            return financial
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in update_financial: {str(e)}")
-            raise Exception("Failed to update financial record due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in update_financial: {str(e)}")
-            raise Exception("Failed to update financial record")
-
-    def delete_financial(self, financial_id: str) -> bool:
-        """Soft delete a financial record"""
-        try:
-            financial = self.get_financial_by_id(financial_id)
-            if not financial:
-                return False
-
-            # Soft delete by setting is_deleted to True
-            financial.is_deleted = True
-            db.session.commit()
-
-            current_app.logger.info(
-                f"Financial record deleted: {financial.description}"
-            )
-            return True
-
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in delete_financial: {str(e)}")
-            raise Exception("Failed to delete financial record due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in delete_financial: {str(e)}")
-            raise Exception("Failed to delete financial record")
-
-    def generate_financial_reference(self, financials_number: int) -> str:
-        """Generate a financial reference number"""
-        financials_number += 1
-        random_caps = ''.join(random.choices(string.ascii_uppercase, k=5))
-        return f"{random_caps}-{financials_number:05d}"
 
 
 class InventoryService:
@@ -2570,9 +1757,6 @@ class PurchaseService:
             from .models import Purchase
 
             purchase = Purchase.query.filter_by(id=purchase_id, camp_id=camp_id).first()
-            if purchase:
-                user = User.query.get(purchase.sold_by)
-                purchase.sold_by = user.full_name if user else purchase.sold_by
             return purchase
         except SQLAlchemyError as e:
             current_app.logger.error(f"Database error in get_purchase_by_id: {str(e)}")
@@ -2588,9 +1772,6 @@ class PurchaseService:
                 .order_by(Purchase.purchase_date.desc())
                 .all()
             )
-            for purchase in purchases:
-                user = User.query.get(purchase.sold_by)
-                purchase.sold_by = user.full_name if user else purchase.sold_by
             return purchases
         except SQLAlchemyError as e:
             current_app.logger.error(
@@ -2813,8 +1994,6 @@ class PurchaseService:
             # Update purchase fields
             if "amount" in update_data and update_data["amount"] is not None:
                 purchase.amount = Decimal(str(update_data["amount"]))
-            if "sold_by" in update_data and update_data["sold_by"] is not None:
-                purchase.sold_by = update_data["sold_by"]
             if "camper_name" in update_data:
                 purchase.camper_name = update_data["camper_name"]
             # Persist normalized items and inventory_ids
@@ -3205,7 +2384,6 @@ class PledgeService:
                 pledge.status = "fulfilled"
 
             # Create financial record for the fulfillment
-            financial_service = FinancialService()
             financial_data = {
                 "amount": fulfillment_amount,
                 "received_by": recorded_by,
@@ -3216,7 +2394,7 @@ class PledgeService:
                 "payment_method": fulfillment_data["payment_method"],
                 "approved_by": recorded_by,
             }
-            financial_service.create_financial(financial_data, camp_id)
+            add_entry(camp_id, financial_data, commit=False)
 
             db.session.add(fulfillment)
             db.session.commit()
@@ -3285,7 +2463,6 @@ class PledgeService:
                 pledge.status = "pending"
 
             # Create reversal financial record
-            financial_service = FinancialService()
             financial_data = {
                 "amount": float(fulfillment.amount),
                 "received_by": "System",
@@ -3296,7 +2473,7 @@ class PledgeService:
                 "payment_method": fulfillment.payment_method,
                 "approved_by": "System",
             }
-            financial_service.create_financial(financial_data, camp_id)
+            add_entry(camp_id, financial_data, commit=False)
 
             db.session.delete(fulfillment)
             db.session.commit()
@@ -3564,9 +2741,10 @@ class RoomAllocationService:
                 if field not in allocation_data or not allocation_data[field]:
                     raise ValueError(f"Missing required field: {field}")
 
-            # Get room and validate
-            room_service = RoomService()
-            room = room_service.get_room_by_id(allocation_data["room_id"])
+            # Lock the room so two people cannot both take the last bed
+            room = Room.query.filter_by(
+                id=allocation_data["room_id"]
+            ).populate_existing().with_for_update().first()
             if not room:
                 raise ValueError("Room not found")
 
@@ -3620,9 +2798,6 @@ class RoomAllocationService:
                 
                 db.session.add(allocation)
                 allocations.append(allocation)
-                
-                # Mark registration as checked in when allocated a room
-                registration.has_checked_in = True
 
             db.session.commit()
 
@@ -3630,7 +2805,7 @@ class RoomAllocationService:
             for allocation in allocations:
                 self._send_allocation_notification(allocation)
 
-            current_app.logger.info(f"Room allocated: {len(allocations)} registrations allocated to room {room.hostel_name} {room.block}-{room.room_number} and marked as checked in")
+            current_app.logger.info(f"Room allocated: {len(allocations)} registrations allocated to room {room.hostel_name} {room.block}-{room.room_number}")
             return allocations
 
         except ValueError:
@@ -3651,6 +2826,9 @@ class RoomAllocationService:
             if not allocation:
                 return None
 
+            if update_data.get("is_active") and not allocation.is_active:
+                raise ValueError("Assign the camper to the room again instead")
+
             # Update fields
             updatable_fields = ["is_active", "notes"]
             for field in updatable_fields:
@@ -3662,6 +2840,8 @@ class RoomAllocationService:
             current_app.logger.info(f"Room allocation updated: {allocation.id}")
             return allocation
 
+        except ValueError:
+            raise
         except SQLAlchemyError as e:
             db.session.rollback()
             current_app.logger.error(f"Database error in update_allocation: {str(e)}")
@@ -3672,21 +2852,16 @@ class RoomAllocationService:
             raise Exception("Failed to update allocation")
 
     def deallocate_room(self, allocation_id: str) -> bool:
-        """Deallocate a room (set allocation as inactive and mark registration as not checked in)"""
+        """Take a camper out of a room. Whether they have arrived does not change."""
         try:
             allocation = self.get_allocation_by_id(allocation_id)
             if not allocation:
                 return False
 
-            # Mark registration as not checked in when deallocating room
-            registration = allocation.registration
-            if registration:
-                registration.has_checked_in = False
-
             db.session.delete(allocation)
             db.session.commit()
 
-            current_app.logger.info(f"Room deallocated: allocation {allocation.id} and registration marked as not checked in")
+            current_app.logger.info(f"Room deallocated: allocation {allocation.id}")
             return True
 
         except SQLAlchemyError as e:
@@ -4053,8 +3228,6 @@ class FoodAllocationService:
             allocated_count = FoodAllocation.query.filter_by(food_id=food.id).count()
             available_quantity = food.quantity - allocated_count
 
-            food.quantity = food.quantity - 1
-            
             if available_quantity <= 0:
                 raise ValueError(f"No more {food.name} available for allocation")
 
