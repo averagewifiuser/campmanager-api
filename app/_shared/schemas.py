@@ -53,11 +53,6 @@ class SuccessMessageWrapperSchema(Schema):
 
 
 # Error Response Wrapper
-class ErrorResponseWrapperSchema(Schema):
-    """Wrapper for error responses"""
-    data = fields.Nested(ErrorSchema, required=True)
-
-
 # Pagination Schema
 class PaginationSchema(Schema):
     """Schema for pagination metadata"""

@@ -258,16 +258,6 @@ class PaymentFormRequestWrapperSchema(Schema):
     data = fields.Nested(PaymentFormSchema, required=True)
 
 
-class PaymentResponseSchema(BaseResponseSchema):
-    amount = fields.Decimal(required=True)
-    payment_channel = fields.String(required=True)
-    payment_reference = fields.String()
-    payment_metadata = fields.Dict()
-    registrations = fields.List(fields.Dict())
-    payment_date = fields.DateTime()
-    recorded_by = fields.String()
-
-
 class FinancialResponseSchema(BaseResponseSchema):
     amount = fields.Decimal(required=True)
     received_by = fields.String(required=True)
@@ -495,30 +485,6 @@ class FoodResponseSchema(BaseResponseSchema):
 
 
 # Food Allocation Schemas
-class FoodAllocationCreateSchema(Schema):
-    """Schema for creating food allocation"""
-    food_id = fields.String(required=True)
-    registration_id = fields.String(required=True)
-
-
-class FoodAllocationResponseSchema(BaseResponseSchema):
-    """Schema for food allocation response"""
-    food_id = fields.String()
-    registration_id = fields.String()
-    camp_id = fields.String()
-    allocated_by = fields.String()
-    allocation_date = fields.DateTime()
-    food = fields.Nested(FoodResponseSchema, required=False)
-    registration = fields.Nested(RegistrationResponseSchema, required=False)
-
-
-class BulkFoodAllocationSchema(Schema):
-    """Schema for bulk food allocation"""
-    food_id = fields.String(required=True)
-    registration_ids = fields.List(fields.String(), required=True, validate=validate.Length(min=1))
-    category_id = fields.String(required=False)  # Optional: allocate to all in category
-
-
 class EmailQrSchema(Schema):
     camperCode = fields.String(required=True)
     name = fields.String(required=True)
@@ -607,25 +573,10 @@ class FoodUpdateRequestSchema(Schema):
     data = fields.Nested(FoodUpdateSchema, required=True)
 
 
-class FoodAllocationCreateRequestSchema(Schema):
-    """Wrapper for food allocation creation request"""
-    data = fields.Nested(FoodAllocationCreateSchema, required=True)
-
-
-class BulkFoodAllocationRequestSchema(Schema):
-    """Wrapper for bulk food allocation request"""
-    data = fields.Nested(BulkFoodAllocationSchema, required=True)
-
-
 # Specific Response Wrappers
 class CampResponseWrapperSchema(Schema):
     """Wrapper for camp response"""
     data = fields.Nested(CampResponseSchema, required=True)
-
-
-class ChurchResponseWrapperSchema(Schema):
-    """Wrapper for church response"""
-    data = fields.Nested(ChurchResponseSchema, required=True)
 
 
 class CategoryResponseWrapperSchema(Schema):
@@ -647,11 +598,6 @@ class RegistrationLinkResponseWrapperSchema(Schema):
 class FoodResponseWrapperSchema(Schema):
     """Wrapper for food response"""
     data = fields.Nested(FoodResponseSchema, required=True)
-
-
-class FoodAllocationResponseWrapperSchema(Schema):
-    """Wrapper for food allocation response"""
-    data = fields.Nested(FoodAllocationResponseSchema, required=True)
 
 
 # List Response Wrappers
@@ -680,32 +626,9 @@ class RegistrationLinkListResponseWrapperSchema(Schema):
     data = fields.List(fields.Nested(RegistrationLinkResponseSchema), required=True)
 
 
-class PaymentListResponseWrapperSchema(Schema):
-    """Wrapper for payment response"""
-    data = fields.List(fields.Nested(PaymentResponseSchema), required=True)
-
-class PaymentResponseWrapperSchema(Schema):
-    """Wrapper for payment response"""
-    data = fields.Nested(PaymentResponseSchema, required=True)
-
-
 class FoodListResponseWrapperSchema(Schema):
     """Wrapper for food list response"""
     data = fields.List(fields.Nested(FoodResponseSchema), required=True)
-
-
-class FoodAllocationListResponseWrapperSchema(Schema):
-    """Wrapper for food allocation list response"""
-    data = fields.List(fields.Nested(FoodAllocationResponseSchema), required=True)
-
-
-class OTPRequest(Schema):
-    camper_code = fields.String(required=True)
-    otp_code = fields.String(required=False)
-
-
-class OTPRequestWrapperSchema(Schema):
-    data = fields.Nested(OTPRequest, required=True)
 
 
 # Financial Schemas
@@ -837,4 +760,3 @@ class RoomAllocationResponseWrapperSchema(Schema):
 class RoomAllocationListResponseWrapperSchema(Schema):
     """Wrapper for room allocation list response"""
     data = fields.List(fields.Nested(RoomAllocationResponseSchema), required=True)
-

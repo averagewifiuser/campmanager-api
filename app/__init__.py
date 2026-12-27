@@ -129,43 +129,19 @@ def create_app(config_name=None):
 
 def register_blueprints(app: APIFlask):
     """Register application blueprints"""
-    
-    # User authentication routes
-    from .user.routes import user_bp
-    app.register_blueprint(user_bp)
-    
-    # Organisations: settings, team and churches
-    from .organisation.routes import organisation_bp
-    app.register_blueprint(organisation_bp)
-
-    # Camp management routes
-    from .camp.routes import camp_bp
-    app.register_blueprint(camp_bp)
-    
-    # Public registration routes
-    from .camp.public_routes import public_bp
-    app.register_blueprint(public_bp)
-
-    # Campers, the desk, groups and the waitlist
-    from .camp.people_routes import people_bp
-    app.register_blueprint(people_bp)
-
-    # Overview, meals, rooms in bulk and the program
-    from .camp.day_routes import day_bp
-    app.register_blueprint(day_bp)
-
-    # A camper's own registration
     from .camp.camper_routes import camper_bp
-    app.register_blueprint(camper_bp)
-
-    # Payment and ledger routes
+    from .camp.day_routes import day_bp
     from .camp.money_routes import money_bp
-    app.register_blueprint(money_bp)
-
-    # Camp report routes
+    from .camp.people_routes import people_bp
+    from .camp.public_routes import public_bp
     from .camp.report_routes import report_bp
-    app.register_blueprint(report_bp)
-    
+    from .camp.routes import camp_bp
+    from .organisation.routes import organisation_bp
+    from .user.routes import user_bp
+
+    for blueprint in (user_bp, organisation_bp, camp_bp, public_bp, people_bp, day_bp, camper_bp, money_bp, report_bp):
+        app.register_blueprint(blueprint)
+
     # Health check route
     @app.route('/health')
     def health_check():
