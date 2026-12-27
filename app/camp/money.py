@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from sqlalchemy import func
+
 from app._shared.api_errors import ConflictError, NotFoundError, ValidationError
 from app.extensions import db
 from app.user.models import User
@@ -228,9 +230,14 @@ def _campers_by_payment(payment_ids: List[str]) -> Dict[str, List[Dict[str, Any]
 # --- Ledger ---------------------------------------------------------------------------
 
 def ledger(camp_id: str, deleted: bool = False) -> List[Dict[str, Any]]:
-    """The camp's ledger, newest first; or only the entries that were deleted."""
+    """
+    The camp's ledger, or only the entries that were deleted.
+
+    Newest day first. Within a day the last one added is on top, because entries typed in by
+    hand have a day but no time.
+    """
     entries = Financial.query.filter_by(camp_id=camp_id, is_deleted=deleted).order_by(
-        Financial.date.desc()
+        func.date(Financial.date).desc(), Financial.created_at.desc()
     ).all()
     return ledger_view(entries)
 

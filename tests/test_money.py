@@ -1,5 +1,6 @@
 """Payments and the ledger: money is counted once and nothing disappears without a reason."""
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -147,6 +148,13 @@ def test_adding_an_entry(client, world):
     assert response.status_code == 201
     (row,) = ledger(client, world)
     assert (row['amount'], row['recorded_by']) == ('12.5', world.owner.full_name)
+
+
+def test_an_entry_typed_in_today_is_above_a_payment_taken_earlier_today(client, world):
+    pay(client, world, 100)
+    entry(world, description='Yesterday', date=datetime.now(timezone.utc) - timedelta(days=1))
+    entry(world, description='Taxi', date=datetime.combine(datetime.now(timezone.utc).date(), datetime.min.time()))
+    assert [row['description'] for row in ledger(client, world)] == ['Taxi', 'Payment for camp registration', 'Yesterday']
 
 
 def test_editing_keeps_who_recorded_it_and_what_it_said_before(client, world):
