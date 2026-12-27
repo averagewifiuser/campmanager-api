@@ -14,6 +14,7 @@ import uuid
 from app import create_app
 from config import TestingConfig
 from app.extensions import db, limiter
+from app.organisation.models import MANAGER, VOLUNTEER, Membership, Organisation
 from app.user.models import User
 from app.camp.models import Camp, CampWorker, Church, Category, CustomField, RegistrationLink, Registration
 
@@ -51,7 +52,8 @@ def app():
         db.create_all()
         yield app
         
-        # Cleanup
+        # Cleanup. Close the session first: an open one would block the drops on Postgres
+        db.session.remove()
         db.drop_all()
         db.engine.dispose()
     
@@ -80,6 +82,17 @@ def outbox(monkeypatch):
         lambda send, *args, **kwargs: sent.append((send.__name__, args)),
     )
     return sent
+
+
+def new_organisation(*managers, name='Test Church'):
+    """An organisation run by these people"""
+    organisation = Organisation(name=name)
+    db.session.add(organisation)
+    db.session.flush()
+    for person in managers:
+        db.session.add(Membership(user=person, organisation=organisation, role=MANAGER))
+    db.session.commit()
+    return organisation
 
 
 @pytest.fixture
@@ -196,11 +209,10 @@ def sample_camp(db_session, sample_user, sample_camp_data):
         base_fee=sample_camp_data['base_fee'],
         capacity=sample_camp_data['capacity'],
         description=sample_camp_data['description'],
-        registration_deadline=sample_camp_data['registration_deadline']
+        registration_deadline=sample_camp_data['registration_deadline'],
+        organisation_id=new_organisation(sample_user).id
     )
     db.session.add(camp)
-    db.session.flush()
-    db.session.add(CampWorker(user_id=sample_user.id, camp_id=camp.id, role='camp_manager'))
     db.session.commit()
     return camp
 
@@ -218,7 +230,7 @@ def sample_church(db_session, sample_camp, sample_church_data):
     """Create a sample church for testing"""
     church = Church(
         name=sample_church_data['name'],
-        camp_id=sample_camp.id
+        organisation_id=sample_camp.organisation_id
     )
     db.session.add(church)
     db.session.commit()
@@ -486,10 +498,9 @@ def create_test_camp(db_session, user, name="Test Camp"):
         capacity=100,
         description="Test camp description",
         registration_deadline=datetime.now(timezone.utc) + timedelta(days=20),
+        organisation_id=new_organisation(user, name=f'{name} organisation').id,
     )
     db.session.add(camp)
-    db.session.flush()
-    db.session.add(CampWorker(user_id=user.id, camp_id=camp.id, role=user.role))
     db.session.commit()
     return camp
 
@@ -516,9 +527,10 @@ class CampWorld:
 
     def __init__(self, name):
         self.name = name
-        self.camp = create_test_camp(None, self._person(f'{name}-owner', 'camp_manager'), name)
+        self.camp = create_test_camp(None, self._person(f'{name}-owner'), name)
+        self.organisation = self.camp.organisation
         self.owner = User.query.filter_by(email=f'{name}-owner@example.com').first()
-        self.church = self._add(Church(name=f'{name} Church', camp_id=self.camp.id))
+        self.church = self._add(Church(name=f'{name} Church', organisation_id=self.organisation.id))
         self.category = self._add(Category(name='Adult', camp_id=self.camp.id))
         self.field = self._add(CustomField(field_name='Diet', field_type='text', camp_id=self.camp.id))
         self.link = self._add(RegistrationLink(
@@ -532,11 +544,8 @@ class CampWorld:
         db.session.commit()
         return record
 
-    def _person(self, name, role, permissions=()):
-        return self._add(User(
-            email=f'{name}@example.com', full_name=name, role=role,
-            permissions=list(permissions), password_hash='unused',
-        ))
+    def _person(self, name, **values):
+        return self._add(User(email=f'{name}@example.com', full_name=name, **values))
 
     def add_camper(self, owes='100.00', sex='male', code=None, **extra):
         values = {
@@ -549,11 +558,19 @@ class CampWorld:
         }
         return self._add(Registration(**{**values, **extra}))
 
-    def staff(self, *permissions, role='volunteer'):
-        """Headers for a new member of this camp's staff."""
-        person = self._person(uuid.uuid4().hex, role, permissions)
-        self._add(CampWorker(user_id=person.id, camp_id=self.camp.id, role=role))
-        return signed_in_as(person)
+    def worker(self, *permissions, job=None, access_ends=None):
+        """A new volunteer in this camp, with these pages or this job."""
+        person = self._person(uuid.uuid4().hex)
+        self._add(Membership(user=person, organisation=self.organisation, role=VOLUNTEER))
+        self._add(CampWorker(
+            user_id=person.id, camp_id=self.camp.id, role='volunteer',
+            job=job, permissions=list(permissions), access_ends=access_ends,
+        ))
+        return person
+
+    def staff(self, *permissions, **job):
+        """Headers for a new volunteer in this camp."""
+        return signed_in_as(self.worker(*permissions, **job))
 
     @property
     def as_owner(self):

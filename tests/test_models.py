@@ -11,6 +11,10 @@ from decimal import Decimal
 import uuid
 
 from app.user.models import User
+from app.organisation.access import managed_organisations
+from app.organisation.churches import list_churches
+from app.organisation.models import Membership
+from tests.conftest import new_organisation
 from app.camp.models import Camp, Church, Category, CustomField, RegistrationLink, Registration
 
 
@@ -28,25 +32,15 @@ class TestBaseModel:
         assert isinstance(sample_user.updated_at, datetime)
     
     def test_to_dict_method(self, sample_user):
-        """Test BaseModel to_dict method"""
-        user_dict = sample_user.to_dict()
-        
-        assert isinstance(user_dict, dict)
-        assert 'id' in user_dict
-        assert 'created_at' in user_dict
-        assert 'updated_at' in user_dict
-        assert 'email' in user_dict
-        assert 'full_name' in user_dict
-        assert 'role' in user_dict
-        
-        # Password hash should not be included
-        assert 'password_hash' not in user_dict
-        
-        # Check that UUID and datetime are converted to strings
-        assert isinstance(user_dict['id'], str)
-        assert isinstance(user_dict['created_at'], str)
-        assert isinstance(user_dict['updated_at'], str)
-    
+        """The shared to_dict turns IDs and dates into text"""
+        organisation = new_organisation(sample_user)
+        membership = Membership.query.filter_by(organisation_id=organisation.id).one()
+        values = membership.to_dict()
+        assert values['user_id'] == sample_user.id
+        assert isinstance(values['id'], str)
+        assert isinstance(values['created_at'], str)
+        assert isinstance(values['updated_at'], str)
+
     def test_save_method(self, db_session):
         """Test BaseModel save method"""
         user = User(
@@ -142,20 +136,14 @@ class TestUserModel:
         assert sample_user.check_password('wrongpassword') is False
         assert sample_user.check_password('') is False
     
-    def test_user_to_dict_excludes_password(self, sample_user):
-        """Test that to_dict excludes password_hash"""
-        user_dict = sample_user.to_dict()
-        
-        assert 'password_hash' not in user_dict
-        assert 'email' in user_dict
-        assert 'full_name' in user_dict
-        assert 'role' in user_dict
-    
+    def test_user_to_dict_never_includes_secrets(self, sample_user):
+        """Only who they are leaves the model, never password or code hashes"""
+        assert set(sample_user.to_dict()) == {'id', 'full_name', 'email', 'phone'}
+
     def test_user_relationships(self, sample_user, sample_camp):
         """Test user relationships"""
-        # User should have camps relationship
-        assert hasattr(sample_user, 'camp_workers')
-        assert sample_camp in [work.camp for work in sample_user.camp_workers]
+        # User manages the organisation the camp belongs to
+        assert sample_camp.organisation in managed_organisations(sample_user)
         
         # User should have registration_links relationship
         assert hasattr(sample_user, 'registration_links')
@@ -190,7 +178,6 @@ class TestCampModel:
     
     def test_camp_relationships(self, sample_camp, sample_church, sample_category):
         """Test camp relationships"""
-        assert hasattr(sample_camp, 'churches')
         assert hasattr(sample_camp, 'categories')
         assert hasattr(sample_camp, 'custom_fields')
         assert hasattr(sample_camp, 'registrations')
@@ -198,7 +185,7 @@ class TestCampModel:
         assert hasattr(sample_camp, 'camp_workers')
         
         # Test actual relationships
-        assert sample_church in sample_camp.churches
+        assert sample_church in list_churches(sample_camp.organisation_id)
         assert sample_category in sample_camp.categories
 
 
@@ -210,17 +197,14 @@ class TestChurchModel:
         """Test church creation with valid data"""
         church = Church(
             name=sample_church_data['name'],
-            camp_id=sample_camp.id
+            organisation_id=sample_camp.organisation_id
         )
         
         assert church.name == sample_church_data['name']
-        assert church.camp_id == sample_camp.id
     
     def test_church_relationships(self, sample_church, sample_camp):
         """Test church relationships"""
-        assert hasattr(sample_church, 'camp')
         assert hasattr(sample_church, 'registrations')
-        assert sample_church.camp == sample_camp
 
 
 @pytest.mark.unit

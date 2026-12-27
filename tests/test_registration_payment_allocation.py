@@ -15,6 +15,7 @@ import pytest
 from app.extensions import db
 from app.camp.models import Camp, Category, Church, Payment, Registration
 from app.user.models import User
+from tests.conftest import new_organisation
 
 
 @pytest.fixture
@@ -41,6 +42,7 @@ def camp(db_session):
         base_fee=Decimal('500.00'),
         capacity=20,
         registration_deadline=datetime.now(timezone.utc) + timedelta(days=1),
+        organisation_id=new_organisation().id,
     )
     db.session.add(record)
     db.session.commit()
@@ -49,7 +51,7 @@ def camp(db_session):
 
 @pytest.fixture
 def church(db_session, camp):
-    record = Church(name='Allocation Church', camp_id=camp.id)
+    record = Church(name='Allocation Church', organisation_id=camp.organisation_id)
     db.session.add(record)
     db.session.commit()
     return record

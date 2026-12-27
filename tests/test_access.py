@@ -11,7 +11,8 @@ from app.camp.models import (
 )
 from app.camp.camper_session import camper_token
 from app.extensions import db
-from app.user.models import PAGE_PERMISSIONS, User
+from app.organisation.jobs import PAGE_PERMISSIONS
+from app.user.models import User
 
 FRAMEWORK = ('static', 'openapi')
 
@@ -141,44 +142,23 @@ def test_a_staff_token_does_not_pass_as_a_camper(client, world):
 
 
 def test_camp_grant_needs_membership(world, other_world):
-    assert camp_grant(world.owner, world.camp.id).is_manager
-    assert camp_grant(world.owner, other_world.camp.id) is None
+    assert camp_grant(world.owner, world.camp).is_manager
+    assert camp_grant(world.owner, other_world.camp) is None
 
 
 # --- Accounts -------------------------------------------------------------------------
 
-def new_person(camp_id, **extra):
-    return {'data': {
-        'email': 'new@example.com', 'password': 'long-enough-1', 'full_name': 'New Person',
-        'camp_id': camp_id, **extra,
-    }}
+def test_nobody_can_sign_themselves_up_as_staff(client):
+    body = {'data': {'email': 'new@example.com', 'password': 'long-enough-1', 'full_name': 'New Person'}}
+    assert client.post('/auth/register', json=body).status_code == 404
 
 
-def test_only_a_manager_can_create_an_account(client, world):
-    body = new_person(world.camp.id, role='camp_manager')
-    assert client.post('/auth/register', json=body).status_code == 401
-    assert client.post('/auth/register', json=body, headers=world.staff('payments')).status_code == 403
-    assert User.query.filter_by(email='new@example.com').first() is None
-
-
-def test_a_manager_cannot_add_people_to_someone_elses_camp(client, world, other_world):
-    body = new_person(other_world.camp.id)
-    assert client.post('/auth/register', json=body, headers=world.as_owner).status_code == 403
-
-
-def test_a_manager_adds_a_volunteer_to_their_camp(client, world):
-    body = new_person(world.camp.id, permissions=['rooms'])
-    assert client.post('/auth/register', json=body, headers=world.as_owner).status_code == 201
-    person = User.query.filter_by(email='new@example.com').one()
-    assert person.role == 'volunteer'
-    assert camp_grant(person, world.camp.id).permissions == {'rooms'}
-
-
-def test_nobody_can_change_their_own_role(client, world):
+def test_nobody_can_change_their_own_access(client, world):
     headers = world.staff('rooms')
-    response = client.put('/auth/me', headers=headers, json={'data': {'role': 'camp_manager'}})
-    assert response.status_code == 422
-    assert client.get('/auth/me', headers=headers).get_json()['data']['role'] == 'volunteer'
+    for change in ({'role': 'camp_manager'}, {'permissions': ['payments']}, {'is_manager': True}):
+        assert client.put('/auth/me', headers=headers, json={'data': change}).status_code == 422
+    (camp,) = client.get('/auth/me', headers=headers).get_json()['data']['camps']
+    assert camp['permissions'] == ['rooms'] and not camp['is_manager']
 
 
 # --- What answers contain -------------------------------------------------------------

@@ -8,6 +8,8 @@ from app.camp.audit import AuditEntry
 from app.camp.models import Financial, Payment, Pledge
 from app.camp.money import COUNTED_TWICE_PREFIX, new_reference, share_out, staff_names
 from app.extensions import db
+from app.user.models import User
+from release_check import report
 
 
 def pay(client, world, amount, campers=None, **extra):
@@ -219,12 +221,16 @@ def test_staff_names_ignores_blanks_and_strangers(world):
     assert staff_names([None, '', 'Yaw', world.owner.id]) == {world.owner.id: world.owner.full_name}
 
 
-def test_the_release_check_lists_lost_accounts_and_double_counting_without_changing_anything(client, world, runner):
+def test_the_release_check_lists_managers_lost_accounts_and_double_counting(client, world):
     first = pay(client, world, 100).get_json()['data'][0]
     entry(world, amount=20, description=COUNTED_TWICE_PREFIX + first['payment_reference'])
-    world._person('lost', 'volunteer')
-    output = runner.invoke(args=['release-check']).output
-    assert 'lost@example.com' in output and 'home-owner@example.com' not in output
-    assert 'home: 1 entries, 20.00' in output
-    assert 'payments amount: 100.00' in output
+    db.session.add(User(full_name='Lost Person', email='lost@example.com'))
+    world.worker(job='gate')
+    world.owner.role = 'camp_manager'
+    db.session.commit()
+    lines = list(report(db.session.connection()))
+    accounts = lines.index('Accounts in no camp. They will not be able to open anything')
+    assert any('lost@example.com' in line for line in lines[accounts:])
+    assert '  home: 1 entries, 20.00' in lines
+    assert any(line.startswith('  payments amount: 100') for line in lines)
     assert Financial.query.filter_by(is_deleted=False).count() == 2

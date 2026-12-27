@@ -19,57 +19,6 @@ from app.camp.models import Camp, Church, Category, Registration
 class TestUserWorkflow:
     """Test complete user workflow"""
     
-    def test_user_registration_and_login_workflow(self, client, db_session, world):
-        """Test complete user registration and login workflow"""
-        # Step 1: Register a new user
-        registration_data = {
-            'data': {
-                'email': 'workflow@example.com',
-                'password': 'workflowpass123',
-                'full_name': 'Workflow User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        register_response = client.post('/auth/register', json=registration_data, headers=world.as_owner)
-        assert register_response.status_code == 201
-        
-        register_data = register_response.get_json()
-        user_id = register_data['data']['id']
-        
-        # Verify user exists in database
-        user = db_session.query(User).filter_by(id=user_id).first()
-        assert user is not None
-        assert user.email == registration_data['data']['email']
-        
-        # Step 2: Login with the new user
-        login_data = {
-            'data': {
-                'email': registration_data['data']['email'],
-                'password': registration_data['data']['password']
-            }
-        }
-        
-        login_response = client.post('/auth/login', json=login_data)
-        assert login_response.status_code == 200
-        
-        login_result = login_response.get_json()
-        access_token = login_result['data']['access_token']
-        
-        # Step 3: Access protected route with token
-        headers = {
-            'Authorization': f'Bearer {access_token}',
-            'Content-Type': 'application/json'
-        }
-        
-        profile_response = client.get('/auth/me', headers=headers)
-        assert profile_response.status_code == 200
-        
-        profile_data = profile_response.get_json()
-        assert profile_data['data']['email'] == registration_data['data']['email']
-        assert profile_data['data']['id'] == user_id
-    
     def test_user_profile_update_workflow(self, client, sample_user, sample_user_data):
         """Test user profile update workflow"""
         # Step 1: Login
@@ -151,59 +100,6 @@ class TestRegistrationWorkflow:
 
 
 @pytest.mark.integration
-class TestDatabaseTransactions:
-    """Test database transaction handling"""
-    
-    def test_user_creation_transaction(self, client, db_session, world):
-        """Test that user creation is properly transactional"""
-        initial_user_count = db_session.query(User).count()
-        
-        # Try to create user with invalid data (should fail)
-        invalid_data = {
-            'data': {
-                'email': 'invalid-email',  # Invalid email format
-                'password': 'pass',
-                'full_name': 'Test User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', json=invalid_data, headers=world.as_owner)
-        assert response.status_code in [400, 422]
-        
-        # Verify no user was created
-        final_user_count = db_session.query(User).count()
-        assert final_user_count == initial_user_count
-    
-    def test_successful_user_creation_commits(self, client, db_session, world):
-        """Test that successful user creation commits to database"""
-        initial_user_count = db_session.query(User).count()
-        
-        valid_data = {
-            'data': {
-                'email': 'transaction_test@example.com',
-                'password': 'validpassword123',
-                'full_name': 'Transaction Test User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', json=valid_data, headers=world.as_owner)
-        assert response.status_code == 201
-        
-        # Verify user was created and committed
-        final_user_count = db_session.query(User).count()
-        assert final_user_count == initial_user_count + 1
-        
-        # Verify user exists with correct data
-        user = db_session.query(User).filter_by(email=valid_data['data']['email']).first()
-        assert user is not None
-        assert user.full_name == valid_data['data']['full_name']
-
-
-@pytest.mark.integration
 class TestAPIResponseFormat:
     """Test API response format consistency"""
     
@@ -281,82 +177,35 @@ class TestSecurityIntegration:
         response = client.get('/auth/me', headers=bad_headers)
         assert response.status_code == 401
     
-    def test_password_hashing_integration(self, client, db_session, world):
+    def test_password_hashing_integration(self, sample_user, sample_user_data):
         """Test that passwords are properly hashed"""
-        password = 'testhashingpassword123'
-        user_data = {
-            'data': {
-                'email': 'hashing_test@example.com',
-                'password': password,
-                'full_name': 'Hashing Test User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', json=user_data, headers=world.as_owner)
-        assert response.status_code == 201
-        
-        # Verify password is hashed in database
-        user = db_session.query(User).filter_by(email=user_data['data']['email']).first()
-        assert user is not None
-        assert user.password_hash != password  # Should be hashed
-        assert len(user.password_hash) > 0
-        assert user.check_password(password)  # Should verify correctly
+        assert sample_user_data['password'] not in sample_user.password_hash
+        assert sample_user.check_password(sample_user_data['password'])
 
 
 @pytest.mark.integration
 class TestConcurrentRequests:
     """Test handling of concurrent requests"""
-    
-    def test_concurrent_user_registrations(self, client, db_session, world):
-        """Test concurrent user registrations don't cause conflicts"""
+
+    def test_people_added_at_the_same_moment_all_join(self, client, world):
         import threading
-        import time
-        
-        results = []
+
+        answers = []
         headers = world.as_owner
-        camp_id = world.camp.id
-        
-        def register_user(email_suffix):
-            user_data = {
-                'data': {
-                    'email': f'concurrent_{email_suffix}@example.com',
-                    'password': 'concurrentpass123',
-                    'full_name': f'Concurrent User {email_suffix}',
-                    'role': 'camp_manager',
-                'camp_id': camp_id
-                }
-            }
-            
-            response = client.post('/auth/register', json=user_data, headers=headers)
-            results.append((email_suffix, response.status_code))
-        
-        # Create multiple threads to register users concurrently
-        threads = []
-        for i in range(5):
-            thread = threading.Thread(target=register_user, args=(i,))
-            threads.append(thread)
-        
-        # Start all threads
+        url, camp_id = f'/organisations/{world.organisation.id}/team', world.camp.id
+
+        def add(number):
+            body = {'data': {'full_name': f'Person {number}', 'contact': f'024000100{number}',
+                             'job': 'gate', 'camp_id': camp_id}}
+            answers.append(client.post(url, json=body, headers=headers).status_code)
+
+        threads = [threading.Thread(target=add, args=(number,)) for number in range(5)]
         for thread in threads:
             thread.start()
-        
-        # Wait for all threads to complete
         for thread in threads:
             thread.join()
-        
-        # All registrations should succeed
-        assert len(results) == 5
-        for email_suffix, status_code in results:
-            assert status_code == 201
-        
-        # Verify all users were created
-        for i in range(5):
-            user = db_session.query(User).filter_by(
-                email=f'concurrent_{i}@example.com'
-            ).first()
-            assert user is not None
+        assert answers == [201] * 5
+        assert User.query.filter(User.phone.like('024000100%')).count() == 5
 
 
 @pytest.mark.integration
@@ -450,21 +299,6 @@ class TestErrorHandlingIntegration:
         assert response.content_type == 'application/json'
         
         # Should return proper error structure
-        data = response.get_json()
-        assert 'data' in data
-    
-    def test_missing_required_fields_handling(self, client, world):
-        """Test handling of requests with missing required fields"""
-        incomplete_data = {
-            'data': {
-                'email': 'test@example.com'
-                # Missing password, full_name, role
-            }
-        }
-        
-        response = client.post('/auth/register', json=incomplete_data, headers=world.as_owner)
-        assert response.status_code in [400, 422]
-        
         data = response.get_json()
         assert 'data' in data
 

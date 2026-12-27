@@ -41,7 +41,8 @@ def test_the_list_can_be_narrowed_to_who_has_arrived(client, world):
 def test_the_form_shows_a_new_church_straight_away(client, world):
     path = f'/camps/{world.camp.id}/register'
     client.get(path)
-    client.post(f'/camps/{world.camp.id}/churches', headers=world.as_owner, json={'data': {'name': 'New Church'}})
+    url = f'/organisations/{world.organisation.id}/churches'
+    client.post(url, headers=world.as_owner, json={'data': {'name': 'New Church'}})
     assert 'New Church' in [church['name'] for church in client.get(path).get_json()['data']['churches']]
 
 

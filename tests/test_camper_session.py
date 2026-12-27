@@ -6,7 +6,8 @@ from datetime import date, timedelta
 import pytest
 
 from app.camp import camper_session
-from app.camp.camper_session import MAX_WRONG_TRIES, find_by_camper_code
+from app._shared.one_time_code import MAX_WRONG_TRIES
+from app.camp.camper_session import find_by_camper_code
 from app.camp.models import Registration
 from app.extensions import db, limiter
 

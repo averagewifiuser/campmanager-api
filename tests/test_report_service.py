@@ -29,6 +29,7 @@ from app.camp.models import (
 )
 from app.camp.report_service import ReportService
 from app.user.models import User
+from tests.conftest import new_organisation
 
 
 @pytest.fixture
@@ -61,6 +62,7 @@ def camp(db_session):
         capacity=10,
         description='Camp used for report tests',
         registration_deadline=datetime.now(timezone.utc) + timedelta(days=1),
+        organisation_id=new_organisation().id,
     )
     db.session.add(record)
     db.session.commit()
@@ -74,7 +76,7 @@ def church(db_session, camp):
         district='Test District',
         area='Test Area',
         region='Test Region',
-        camp_id=camp.id,
+        organisation_id=camp.organisation_id,
     )
     db.session.add(record)
     db.session.commit()
@@ -504,7 +506,7 @@ class TestChurches:
     ):
         other = Church(
             name='Second Church', district='Other District', area='Other Area',
-            region='Other Region', camp_id=camp.id,
+            region='Other Region', organisation_id=camp.organisation_id,
         )
         db.session.add(other)
         db.session.commit()
@@ -646,11 +648,12 @@ class TestCampIsolation:
             end_date=datetime.now(timezone.utc).date() + timedelta(days=2),
             location='Elsewhere', base_fee=Decimal('100.00'), capacity=5,
             registration_deadline=datetime.now(timezone.utc) + timedelta(days=1),
+            organisation_id=new_organisation().id,
         )
         db.session.add(other_camp)
         db.session.commit()
 
-        other_church = Church(name='Other Church', camp_id=other_camp.id)
+        other_church = Church(name='Other Church', organisation_id=other_camp.organisation_id)
         other_category = Category(
             name='Other', discount_percentage=Decimal('0'),
             discount_amount=Decimal('0'), camp_id=other_camp.id,

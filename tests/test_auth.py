@@ -14,125 +14,6 @@ from app.user.models import User
 
 
 @pytest.mark.auth
-class TestUserRegistration:
-    """Test user registration functionality"""
-    
-    def test_register_valid_user(self, client, world, db_session):
-        """Test successful user registration"""
-        user_data = {
-            'data': {
-                'email': 'newuser@example.com',
-                'password': 'securepassword123',
-                'full_name': 'New User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', 
-                             json=user_data, headers=world.as_owner,
-                             content_type='application/json')
-        
-        assert response.status_code == 201
-        data = response.get_json()
-        
-        assert 'data' in data
-        assert 'id' in data['data']
-        assert data['data']['email'] == user_data['data']['email']
-        assert data['data']['full_name'] == user_data['data']['full_name']
-        assert data['data']['role'] == user_data['data']['role']
-        assert 'password_hash' not in data['data']
-        
-        # Verify user was created in database
-        user = db_session.query(User).filter_by(email=user_data['data']['email']).first()
-        assert user is not None
-        assert user.email == user_data['data']['email']
-        assert user.check_password(user_data['data']['password'])
-    
-    def test_register_duplicate_email(self, client, world, sample_user):
-        """Test registration with existing email"""
-        user_data = {
-            'data': {
-                'email': sample_user.email,  # Existing email
-                'password': 'newpassword123',
-                'full_name': 'Another User',
-                'role': 'volunteer',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', 
-                             json=user_data, headers=world.as_owner,
-                             content_type='application/json')
-        
-        assert response.status_code == 409
-        data = response.get_json()
-        
-        assert 'data' in data
-        assert data['data']['code'] == 'USER_EXISTS'
-        assert 'already exists' in data['data']['message']
-    
-    def test_register_invalid_data(self, client, world):
-        """Test registration with invalid data"""
-        # Missing required fields
-        user_data = {
-            'data': {
-                'email': 'invalid@example.com'
-                # Missing password, full_name, role
-            }
-        }
-        
-        response = client.post('/auth/register', 
-                             json=user_data, headers=world.as_owner,
-                             content_type='application/json')
-        
-        assert response.status_code in [400, 422]  # Bad request or validation error
-    
-    def test_register_invalid_email(self, client, world):
-        """Test registration with invalid email format"""
-        user_data = {
-            'data': {
-                'email': 'not-an-email',
-                'password': 'securepassword123',
-                'full_name': 'Test User',
-                'role': 'camp_manager',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', 
-                             json=user_data, headers=world.as_owner,
-                             content_type='application/json')
-        
-        assert response.status_code in [400, 422]
-    
-    def test_register_volunteer_role(self, client, world, db_session):
-        """Test registration with volunteer role"""
-        user_data = {
-            'data': {
-                'email': 'volunteer@example.com',
-                'password': 'volunteerpass123',
-                'full_name': 'Volunteer User',
-                'role': 'volunteer',
-                'camp_id': world.camp.id
-            }
-        }
-        
-        response = client.post('/auth/register', 
-                             json=user_data, headers=world.as_owner,
-                             content_type='application/json')
-        
-        assert response.status_code == 201
-        data = response.get_json()
-        
-        assert data['data']['role'] == 'volunteer'
-        
-        # Verify in database
-        user = db_session.query(User).filter_by(email=user_data['data']['email']).first()
-        assert user.role == 'volunteer'
-
-
-@pytest.mark.auth
 class TestUserLogin:
     """Test user login functionality"""
     
@@ -162,7 +43,6 @@ class TestUserLogin:
         user_data = data['data']['user']
         assert user_data['email'] == sample_user_data['email']
         assert user_data['full_name'] == sample_user_data['full_name']
-        assert user_data['role'] == sample_user_data['role']
         assert 'password_hash' not in user_data
         
         # Verify token properties
@@ -187,7 +67,7 @@ class TestUserLogin:
         data = response.get_json()
         
         assert 'data' in data
-        assert data['data']['code'] == 'INVALID_CREDENTIALS'
+        assert data['data']['code'] == 'AUTHENTICATION_ERROR'
         assert 'Invalid email or password' in data['data']['message']
     
     def test_login_invalid_password(self, client, sample_user, sample_user_data):
@@ -206,7 +86,7 @@ class TestUserLogin:
         assert response.status_code == 401
         data = response.get_json()
         
-        assert data['data']['code'] == 'INVALID_CREDENTIALS'
+        assert data['data']['code'] == 'AUTHENTICATION_ERROR'
     
     def test_login_missing_data(self, client):
         """Test login with missing credentials"""
@@ -332,7 +212,6 @@ class TestProtectedRoutes:
         assert data['data']['id'] == str(sample_user.id)
         assert data['data']['email'] == sample_user.email
         assert data['data']['full_name'] == sample_user.full_name
-        assert data['data']['role'] == sample_user.role
         assert 'password_hash' not in data['data']
     
     def test_get_current_user_without_token(self, client):
@@ -405,7 +284,7 @@ class TestUserProfileManagement:
         assert response.status_code == 409
         data = response.get_json()
         
-        assert data['data']['code'] == 'EMAIL_EXISTS'
+        assert data['data']['code'] == 'CONFLICT'
     
     def test_change_password(self, client, auth_headers, sample_user_data):
         """Test changing user password"""
@@ -424,7 +303,7 @@ class TestUserProfileManagement:
         data = response.get_json()
         
         assert 'message' in data['data']
-        assert 'successfully' in data['data']['message'].lower()
+        assert data['data']['message'] == 'Password saved'
     
     def test_change_password_wrong_current(self, client, auth_headers):
         """Test changing password with wrong current password"""
@@ -442,7 +321,7 @@ class TestUserProfileManagement:
         assert response.status_code == 400
         data = response.get_json()
         
-        assert data['data']['code'] == 'INVALID_PASSWORD'
+        assert data['data']['code'] == 'VALIDATION_ERROR'
     
     def test_change_password_missing_data(self, client, auth_headers):
         """Test changing password with missing data"""
@@ -473,7 +352,7 @@ class TestLogout:
         
         assert 'data' in data
         assert 'message' in data['data']
-        assert 'logged out' in data['data']['message'].lower()
+        assert data['data']['message'] == 'Signed out'
     
     def test_logout_without_token(self, client):
         """Test logout without token"""
@@ -491,31 +370,6 @@ class TestLogout:
         response = client.post('/auth/logout', headers=headers)
         
         assert response.status_code == 401
-
-
-@pytest.mark.auth
-class TestRoleBasedAccess:
-    """Test role-based access control"""
-    
-    def test_camp_manager_access(self, client, auth_headers, sample_user):
-        """Test that camp manager can access their profile"""
-        assert sample_user.role == 'camp_manager'
-        
-        response = client.get('/auth/me', headers=auth_headers)
-        
-        assert response.status_code == 200
-        data = response.get_json()
-        assert data['data']['role'] == 'camp_manager'
-    
-    def test_volunteer_access(self, client, volunteer_auth_headers, sample_volunteer):
-        """Test that volunteer can access their profile"""
-        assert sample_volunteer.role == 'volunteer'
-        
-        response = client.get('/auth/me', headers=volunteer_auth_headers)
-        
-        assert response.status_code == 200
-        data = response.get_json()
-        assert data['data']['role'] == 'volunteer'
 
 
 @pytest.mark.auth
