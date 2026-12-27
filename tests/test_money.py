@@ -175,6 +175,7 @@ def test_a_deleted_entry_needs_a_reason_and_can_come_back(client, world):
 def test_a_receipts_own_row_is_changed_only_by_voiding(client, world):
     first = pay(client, world, 100).get_json()['data'][0]
     (row,) = ledger(client, world)
+    assert row['from_payment'] is True
     path = f"/camps/financials/{row['id']}"
     assert client.delete(f'{path}?reason=x', headers=world.as_owner).status_code == 409
     assert client.put(path, headers=world.as_owner, json={'data': {'amount': 1}}).status_code == 409
@@ -188,6 +189,7 @@ def test_old_overpayments_are_listed_and_can_be_removed_by_hand(client, world):
     repeat = entry(world, amount=20, description=COUNTED_TWICE_PREFIX + first['payment_reference'])
     path = f'/camps/{world.camp.id}/financials/counted-twice'
     (pair,) = client.get(path, headers=world.as_owner).get_json()['data']
+    assert (pair['original']['from_payment'], pair['repeat']['from_payment']) == (True, False)
     assert (pair['repeat']['id'], pair['original']['amount']) == (repeat.id, 100)
     assert len(ledger(client, world)) == 2, 'listing must not change anything'
     assert client.delete(f'/camps/financials/{repeat.id}?reason=twice', headers=world.as_owner).status_code == 200
@@ -215,6 +217,15 @@ def test_a_cheque_towards_a_pledge_is_accepted_and_recorded_once(client, world):
                            json={'data': {'amount': 30, 'payment_method': 'cheque'}})
     assert response.status_code == 201, response.get_json()
     assert [Decimal(row['amount']) for row in ledger(client, world)] == [30]
+
+
+def test_a_pledge_payment_says_how_much_has_come_in(client, world):
+    pledge = client.post(f'/camps/{world.camp.id}/pledges', headers=world.as_owner, json={'data': {
+        'amount': 500, 'camper_id': world.camper.id, 'status': 'pending'}}).get_json()['data']
+    client.post(f"/camps/pledges/{pledge['id']}/fulfillments", headers=world.as_owner,
+                json={'data': {'amount': 200, 'payment_method': 'momo'}})
+    (row,) = ledger(client, world)
+    assert (row['description'], row['from_payment']) == ('Pledge payment, 200.00 of 500.00 received so far', False)
 
 
 def test_staff_names_ignores_blanks_and_strangers(world):

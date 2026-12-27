@@ -1637,7 +1637,7 @@ class PledgeService:
                 "transaction_type": "income",
                 "transaction_category": "pledge",
                 "date": datetime.now(timezone.utc),
-                "description": f"Pledge fulfillment - {fulfillment_amount} (Partial: {pledge.fulfilled_amount}/{pledge.amount})",
+                "description": f"Pledge payment, {pledge.fulfilled_amount:,.2f} of {pledge.amount:,.2f} received so far",
                 "payment_method": fulfillment_data["payment_method"],
                 "approved_by": recorded_by,
             }
@@ -1716,7 +1716,7 @@ class PledgeService:
                 "transaction_type": "expense",
                 "transaction_category": "other",
                 "date": datetime.now(timezone.utc),
-                "description": f"Pledge fulfillment reversal - {fulfillment.amount}",
+                "description": "Pledge payment removed",
                 "payment_method": fulfillment.payment_method,
                 "approved_by": "System",
             }

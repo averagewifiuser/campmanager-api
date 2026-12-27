@@ -283,6 +283,7 @@ class FinancialResponseSchema(BaseResponseSchema):
     delete_reason = fields.String()
     deleted_by = fields.String()
     deleted_at = fields.DateTime()
+    from_payment = fields.Boolean(metadata={'description': 'Made by a camper payment, so it is undone by voiding that payment'})
 
 
 class FinancialRequestSchema(Schema):

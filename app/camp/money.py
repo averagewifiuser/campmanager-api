@@ -241,11 +241,24 @@ def ledger_view(entries: List[Financial]) -> List[Dict[str, Any]]:
         person for entry in entries
         for person in (entry.received_by, entry.recorded_by, entry.approved_by, entry.deleted_by)
     )
+    from_payments = _with_live_payment(entries)
     views = [entry.to_dict() for entry in entries]
     for view in views:
+        view['from_payment'] = view['reference_number'] in from_payments
         for field in ('received_by', 'recorded_by', 'approved_by', 'deleted_by'):
             view[field] = names.get(view[field], view[field])
     return views
+
+
+def _with_live_payment(entries: List[Financial]) -> set:
+    """References of the entries a camper payment made. Those are undone by voiding the payment."""
+    return {
+        reference for (reference,) in db.session.query(Payment.payment_reference).filter(
+            Payment.camp_id.in_({entry.camp_id for entry in entries}),
+            Payment.payment_reference.in_([entry.reference_number for entry in entries]),
+            Payment.is_void.is_(False),
+        )
+    }
 
 
 def add_entry(camp_id: str, data: Dict[str, Any], commit: bool = True) -> Financial:
@@ -336,11 +349,9 @@ def counted_twice(camp_id: str) -> List[Dict[str, Any]]:
             Financial.reference_number.in_(references),
         )
     }
+    views = {view['id']: view for view in ledger_view([*repeats, *originals.values()])}
     return [
-        {
-            'repeat': ledger_view([entry])[0],
-            'original': ledger_view([originals[reference]])[0],
-        }
+        {'repeat': views[entry.id], 'original': views[originals[reference].id]}
         for entry, reference in zip(repeats, references)
         if reference in originals
     ]
@@ -363,10 +374,7 @@ def staff_names(ids: Iterable[Optional[str]]) -> Dict[str, str]:
 
 def _refuse_if_receipt(entry: Financial) -> None:
     """A receipt's own row must keep matching the campers it paid for."""
-    linked = Payment.query.filter_by(
-        camp_id=entry.camp_id, payment_reference=entry.reference_number, is_void=False
-    ).first()
-    if linked:
+    if _with_live_payment([entry]):
         raise ConflictError('This money came from a camper payment. Void the payment instead.')
 
 
