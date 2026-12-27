@@ -25,9 +25,11 @@ from .extensions import (
     register_cli_commands, 
     register_shell_context
 )
+from ._shared.access import enforce_access
 from ._shared.auth import AuthMiddleware
 
 from flask_migrate import upgrade
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 
 def create_production_app():
@@ -91,6 +93,11 @@ def create_app(config_name=None):
     app.config.from_object(config_class)
     config_class.init_app(app)
 
+    # Behind a host's proxy, read the visitor's address from the header the proxy sets
+    proxies = app.config['TRUSTED_PROXIES']
+    if proxies:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxies, x_proto=proxies)
+
     # Ensure instance folder exists
     try:
         os.makedirs(app.instance_path)
@@ -101,7 +108,8 @@ def create_app(config_name=None):
     init_extensions(app)
 
     # Auth middleware
-    auth_middleware = AuthMiddleware(app)
+    AuthMiddleware(app)
+    app.before_request(enforce_access)
 
     # Register components
     register_error_handlers(app)
@@ -133,6 +141,14 @@ def register_blueprints(app: APIFlask):
     # Public registration routes
     from .camp.public_routes import public_bp
     app.register_blueprint(public_bp)
+
+    # A camper's own registration
+    from .camp.camper_routes import camper_bp
+    app.register_blueprint(camper_bp)
+
+    # Payment and ledger routes
+    from .camp.money_routes import money_bp
+    app.register_blueprint(money_bp)
 
     # Camp report routes
     from .camp.report_routes import report_bp

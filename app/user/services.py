@@ -3,7 +3,7 @@ from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 from flask_bcrypt import generate_password_hash, check_password_hash
 
-from .models import User, db
+from .models import PAGE_PERMISSIONS, User, db
 from app.camp.models import CampWorker
 
 
@@ -64,7 +64,7 @@ class UserService:
                 - email: User's email address
                 - password: Plain text password
                 - full_name: User's full name
-                - role: User role (optional, defaults to 'camp_manager')
+                - role: User role (optional, defaults to 'volunteer')
                 - camp_id: ID of the camp the user is associated with (optional)
 
         Returns:
@@ -100,30 +100,16 @@ class UserService:
             if existing_user:
                 raise ValueError("User with this email already exists")
 
-            valid_permissions = [
-                "payments",
-                "financials",
-                "pledges",
-                "inventory",
-                "purchases",
-                "rooms",
-                "room_allocations",
-                "food",
-                "food_allocations",
-                "registrations"
-            ]
-
-            if "permissions" in user_data:
-                permissions = user_data["permissions"]
-                if not all(p in valid_permissions for p in permissions):
-                    raise ValueError("Invalid permissions")
+            permissions = user_data.get("permissions") or []
+            if not set(permissions) <= set(PAGE_PERMISSIONS):
+                raise ValueError("Invalid permissions")
 
             # Create new user
             new_user = User(
                 email=email,
                 full_name=full_name,
-                role=user_data.get("role", "camp_manager"),
-                permissions=user_data.get("permissions", []),
+                role=user_data.get("role", "volunteer"),
+                permissions=permissions,
             )
 
             # Set password (this will hash it)
@@ -131,16 +117,16 @@ class UserService:
 
             # Save to database
             db.session.add(new_user)
-            db.session.commit()
+            db.session.flush()
 
-            if "camp_id" in user_data:
+            if user_data.get("camp_id"):
                 new_camp_worker = CampWorker(
                     user_id=new_user.id,
                     camp_id=user_data["camp_id"],
                     role=user_data.get("role", "volunteer"),
                 )
                 db.session.add(new_camp_worker)
-                db.session.commit()
+            db.session.commit()
 
             current_app.logger.info(f"New user created: {email}")
             return new_user
@@ -201,7 +187,6 @@ class UserService:
             update_data: Dictionary containing fields to update
                 - email: New email address (optional)
                 - full_name: New full name (optional)
-                - role: New role (optional)
 
         Returns:
             Updated User object if successful, None otherwise
@@ -236,15 +221,6 @@ class UserService:
                 if len(full_name) < 2:
                     raise ValueError("Full name must be at least 2 characters long")
                 user.full_name = full_name
-
-            # Update role if provided
-            if "role" in update_data:
-                role = update_data["role"]
-                if role not in ["camp_manager", "volunteer"]:
-                    raise ValueError(
-                        "Invalid role. Must be 'camp_manager' or 'volunteer'"
-                    )
-                user.role = role
 
             # Save changes
             db.session.commit()

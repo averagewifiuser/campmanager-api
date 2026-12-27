@@ -2,6 +2,13 @@ from app.extensions import db
 from app._shared.models import BaseModel
 from app.extensions import bcrypt
 
+# Every page a volunteer can be given
+PAGE_PERMISSIONS = (
+    'registrations', 'rooms', 'room_allocations', 'food', 'food_allocations',
+    'payments', 'financials', 'pledges', 'inventory', 'purchases',
+)
+
+
 class User(BaseModel):
     """User model for camp managers and volunteers"""
     __tablename__ = 'users'

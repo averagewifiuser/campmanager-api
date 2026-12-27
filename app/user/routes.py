@@ -1,19 +1,24 @@
-from apiflask import APIBlueprint
+from app._shared.blueprint import Blueprint
 from flask import request, current_app
 from flask_jwt_extended import jwt_required, create_access_token, get_jwt_identity, create_refresh_token
 from datetime import timedelta
 
+from app._shared.access import MANAGER, require_camp_access
+from app._shared.api_errors import APIError
 from app._shared.schemas import SuccessMessageWrapperSchema, ErrorResponseWrapperSchema
+from app.extensions import limiter
 from .schemas import (
     UserRegistrationRequestSchema,
     UserLoginRequestSchema,
-    UserResponseWrapperSchema
+    UserResponseWrapperSchema,
+    ProfileUpdateRequestSchema,
+    PasswordChangeRequestSchema,
 )
 from .services import UserService
 
 
 # Create APIBlueprint for automatic OpenAPI documentation
-user_bp = APIBlueprint('user', __name__, url_prefix='/auth')
+user_bp = Blueprint('user', __name__, url_prefix='/auth')
 
 # Initialize user service
 user_service = UserService()
@@ -23,7 +28,7 @@ user_service = UserService()
 @user_bp.input(UserRegistrationRequestSchema)
 @user_bp.doc(
     summary='Register a new user',
-    description='Create a new user account for camp managers or volunteers'
+    description='A camp manager creates an account for someone in their camp'
 )
 def register(json_data):
     """Register a new user"""
@@ -33,6 +38,9 @@ def register(json_data):
         # Extract data from wrapper
         user_data = json_data['data']
         
+        # A manager can only add people to a camp they manage
+        require_camp_access(user_data['camp_id'], MANAGER, hidden=False)
+
         # Create new user (service will handle duplicate check)
         new_user = user_service.create_user(user_data)
         
@@ -40,6 +48,8 @@ def register(json_data):
             'data': new_user.to_dict(for_api=True)
         }), 201
         
+    except APIError:
+        raise
     except ValueError as e:
         # Handle validation errors from service
         current_app.logger.warning(f"Registration validation error: {str(e)}")
@@ -65,12 +75,13 @@ def register(json_data):
             'data': {
                 'code': 'REGISTRATION_ERROR',
                 'message': 'Failed to register user',
-                'details': {'error': str(e)}
+                'details': None
             }
         }), 500
 
 
 @user_bp.post('/login')
+@limiter.limit('20 per minute')
 @user_bp.input(UserLoginRequestSchema)
 @user_bp.doc(
     summary='User login',
@@ -126,30 +137,12 @@ def login(json_data):
             'data': {
                 'code': 'LOGIN_ERROR',
                 'message': 'Login failed',
-                'details': {'error': str(e)}
+                'details': None
             }
         }), 500
 
 
 @user_bp.post('/refresh')
-@user_bp.output({
-    '200': {
-        'description': 'Token refresh successful',
-        'schema': {
-            'type': 'object',
-            'properties': {
-                'data': {
-                    'type': 'object',
-                    'properties': {
-                        'access_token': {'type': 'string'},
-                        'expires_in': {'type': 'integer'}
-                    }
-                }
-            }
-        }
-    },
-    '401': ErrorResponseWrapperSchema
-})
 @user_bp.doc(
     summary='Refresh access token',
     description='Get a new access token using refresh token'
@@ -195,7 +188,7 @@ def refresh():
             'data': {
                 'code': 'REFRESH_ERROR',
                 'message': 'Token refresh failed',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -206,7 +199,6 @@ def refresh():
     summary='User logout',
     description='Logout user (client should discard tokens)'
 )
-@jwt_required()
 def logout():
     """Logout user"""
     try:
@@ -225,7 +217,7 @@ def logout():
             'data': {
                 'code': 'LOGOUT_ERROR',
                 'message': 'Logout failed',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
@@ -236,7 +228,6 @@ def logout():
     summary='Get current user',
     description='Get details of the currently authenticated user'
 )
-@jwt_required()
 def get_current_user():
     """Get current user details"""
     try:
@@ -267,31 +258,18 @@ def get_current_user():
             'data': {
                 'code': 'GET_USER_ERROR',
                 'message': 'Failed to get user details',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @user_bp.put('/me')
-@user_bp.input({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'full_name': {'type': 'string', 'minLength': 2, 'maxLength': 255},
-                'email': {'type': 'string', 'format': 'email'}
-            }
-        }
-    },
-    'required': ['data']
-})
+@user_bp.input(ProfileUpdateRequestSchema)
 @user_bp.output(UserResponseWrapperSchema)
 @user_bp.doc(
     summary='Update current user',
     description='Update details of the currently authenticated user'
 )
-@jwt_required()
 def update_current_user(json_data):
     """Update current user details"""
     try:
@@ -331,32 +309,18 @@ def update_current_user(json_data):
             'data': {
                 'code': 'UPDATE_USER_ERROR',
                 'message': 'Failed to update user',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
 
 
 @user_bp.put('/me/password')
-@user_bp.input({
-    'type': 'object',
-    'properties': {
-        'data': {
-            'type': 'object',
-            'properties': {
-                'current_password': {'type': 'string'},
-                'new_password': {'type': 'string', 'minLength': 8}
-            },
-            'required': ['current_password', 'new_password']
-        }
-    },
-    'required': ['data']
-})
+@user_bp.input(PasswordChangeRequestSchema)
 @user_bp.output(SuccessMessageWrapperSchema)
 @user_bp.doc(
     summary='Change password',
     description='Change password for the currently authenticated user'
 )
-@jwt_required()
 def change_password(json_data):
     """Change user password"""
     try:
@@ -391,44 +355,6 @@ def change_password(json_data):
             'data': {
                 'code': 'CHANGE_PASSWORD_ERROR',
                 'message': 'Failed to change password',
-                'details': {'error': str(e)}
+                'details': None
             }
         }, 500
-
-
-# Error handlers for the user blueprint
-# @user_bp.errorhandler(400)
-# def bad_request(error):
-#     """Handle bad request errors"""
-#     return {
-#         'data': {
-#             'code': 'BAD_REQUEST',
-#             'message': 'Bad request',
-#             'details': {'error': str(error)}
-#         }
-#     }, 400
-
-
-# @user_bp.errorhandler(422)
-# def validation_error(error):
-#     """Handle validation errors"""
-#     return {
-#         'data': {
-#             'code': 'VALIDATION_ERROR',
-#             'message': 'Validation failed',
-#             'details': error.description if hasattr(error, 'description') else {'error': str(error)}
-#         }
-#     }, 422
-
-
-# @user_bp.errorhandler(500)
-# def internal_error(error):
-#     """Handle internal server errors"""
-#     current_app.logger.error(f"Internal error in user routes: {str(error)}")
-#     return {
-#         'data': {
-#             'code': 'INTERNAL_ERROR',
-#             'message': 'Internal server error',
-#             'details': None
-#         }
-#     }, 500

@@ -46,11 +46,17 @@ from datetime import timedelta
 from typing import Type
 
 
+DEV_SECRET_KEY = 'dev-secret-key-change-in-production'
+
+
 class Config:
     """Base configuration class"""
     
     # Basic Flask config
-    SECRET_KEY = os.environ.get('SECRET_KEY') or 'dev-secret-key-change-in-production'
+    SECRET_KEY = os.environ.get('SECRET_KEY') or DEV_SECRET_KEY
+
+    # Hosts between the internet and this app whose forwarding header can be believed
+    TRUSTED_PROXIES = 0
     
     # Database config
     SQLALCHEMY_DATABASE_URI = os.environ.get('SQLALCHEMY_DATABASE_URI') or 'sqlite:///campmanager.db'
@@ -94,6 +100,9 @@ class Config:
     WTF_CSRF_ENABLED = False  # Disabled for API
     JSON_SORT_KEYS = False
     
+    # Counted in this process's memory: enough for one small server, no extra service to run
+    RATELIMIT_STORAGE_URI = os.environ.get('RATELIMIT_STORAGE_URI') or 'memory://'
+
     # File upload config
     MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB max file size
     UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER') or 'uploads'
@@ -190,9 +199,18 @@ class ProductionConfig(Config):
     LOG_LEVEL = 'DEBUG'
     # LOG_FILE = os.environ.get('LOG_FILE') or '/var/log/campmanager/app.log'
     
+    # Render puts one proxy in front of the app
+    TRUSTED_PROXIES = 1
+
     @staticmethod
     def init_app(app):
         Config.init_app(app)
+        for name in ('SECRET_KEY', 'JWT_SECRET_KEY'):
+            if app.config[name] in (None, '', DEV_SECRET_KEY):
+                raise RuntimeError(
+                    f'{name} is not set. Without it anyone could sign in as anyone, '
+                    'so the server will not start. Set it in the host\'s environment settings.'
+                )
         
         
        

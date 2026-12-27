@@ -10,7 +10,7 @@ class UserRegistrationSchema(Schema):
     password = fields.String(required=True, validate=validate.Length(min=8))
     full_name = fields.String(required=True, validate=validate.Length(min=2))
     role = fields.String(validate=validate.OneOf(['camp_manager', 'volunteer']))
-    camp_id = fields.String(required=False, allow_none=True)
+    camp_id = fields.String(required=True)
     permissions = fields.List(fields.String(), required=False, allow_none=True)
 
 
@@ -42,3 +42,22 @@ class UserLoginRequestSchema(Schema):
 class UserResponseWrapperSchema(Schema):
     """Wrapper for user response"""
     data = fields.Nested(UserResponseSchema, required=True)
+
+
+class ProfileUpdateSchema(Schema):
+    """What a person may change about themselves. Their role is not on this list."""
+    email = fields.Email()
+    full_name = fields.String(validate=validate.Length(min=2, max=255))
+
+
+class ProfileUpdateRequestSchema(Schema):
+    data = fields.Nested(ProfileUpdateSchema, required=True)
+
+
+class PasswordChangeSchema(Schema):
+    current_password = fields.String(required=True)
+    new_password = fields.String(required=True, validate=validate.Length(min=8))
+
+
+class PasswordChangeRequestSchema(Schema):
+    data = fields.Nested(PasswordChangeSchema, required=True)

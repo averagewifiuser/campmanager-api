@@ -14,6 +14,8 @@ from flask_limiter.util import get_remote_address
 from flask_bcrypt import Bcrypt
 import traceback
 
+from ._shared.api_errors import APIError
+
 # Database
 db = SQLAlchemy()
 
@@ -31,8 +33,7 @@ bcrypt = Bcrypt()
 
 # Rate limiting
 limiter = Limiter(
-    key_func=get_remote_address,
-    default_limits=["1000 per hour", "100 per minute"]
+    key_func=get_remote_address
 )
 
 
@@ -55,8 +56,8 @@ def init_extensions(app):
                   allow_headers=['Content-Type', 'Authorization'],
                   supports_credentials=True)
     
-    # Initialize rate limiter
-    # limiter.init_app(app)
+    # Initialize rate limiter. Only sign-in and public routes set a limit.
+    limiter.init_app(app)
     
     # Configure JWT callbacks
     configure_jwt_callbacks(app)
@@ -83,7 +84,7 @@ def configure_jwt_callbacks(app):
             'data': {
                 'code': 'INVALID_TOKEN',
                 'message': 'Invalid token',
-                'details': {'error': str(error)}
+                'details': None
             }
         }, 401
     
@@ -138,19 +139,38 @@ def configure_jwt_callbacks(app):
         if hasattr(user, 'id'):
             return str(user.id)
         return str(user)
-    
-    @jwt.user_lookup_loader
-    def user_lookup_callback(_jwt_header, jwt_data):
-        """Load user object from JWT"""
-        # Import here to avoid circular imports
-        from .user.models import User
-        
-        identity = jwt_data["sub"]
-        return User.query.filter_by(id=identity).first()
+
+
+def first_problem(detail, field=None):
+    """The first message in a nested validation report, with the field it is about"""
+    if isinstance(detail, dict):
+        for name, inner in detail.items():
+            problem = first_problem(inner, name)
+            if problem:
+                return problem
+    if isinstance(detail, list) and detail and isinstance(detail[0], str):
+        return f"{str(field).replace('_', ' ').capitalize()}: {detail[0]}"
+    return None
 
 
 def register_error_handlers(app):
     """Register global error handlers"""
+
+    @app.error_processor
+    def input_error(error):
+        """What a request got wrong, in the same shape as every other error"""
+        return {
+            'data': {
+                'code': 'VALIDATION_ERROR' if error.detail else 'REQUEST_ERROR',
+                'message': first_problem(error.detail) or error.message,
+                'details': error.detail or None
+            }
+        }, error.status_code, error.headers
+
+    @app.errorhandler(APIError)
+    def api_error(error):
+        """Errors the API raises on purpose carry their own status and message"""
+        return error.to_response()
     
     @app.errorhandler(400)
     def bad_request(error):
@@ -159,7 +179,7 @@ def register_error_handlers(app):
             'data': {
                 'code': 'BAD_REQUEST',
                 'message': 'Bad request',
-                'details': {'error': str(error)}
+                'details': None
             }
         }, 400
     
@@ -214,7 +234,7 @@ def register_error_handlers(app):
             'data': {
                 'code': 'CONFLICT',
                 'message': 'Resource conflict',
-                'details': {'error': str(error)}
+                'details': None
             }
         }, 409
     
@@ -262,7 +282,7 @@ def register_error_handlers(app):
             'data': {
                 'code': 'UNEXPECTED_ERROR',
                 'message': 'An unexpected error occurred',
-                'details': str(error)
+                'details': None
             }
         }, 500
 
@@ -270,6 +290,13 @@ def register_error_handlers(app):
 def register_cli_commands(app):
     """Register CLI commands for the application"""
     
+    @app.cli.command('release-check')
+    def release_check():
+        """List totals, accounts without a camp, and double-counted overpayments. Read only."""
+        from .camp.release_check import report
+
+        print(report())
+
     @app.cli.command()
     def init_db():
         """Initialize the database"""
@@ -323,7 +350,7 @@ def register_cli_commands(app):
     def test_db():
         """Test database connection"""
         try:
-            db.session.execute('SELECT 1')
+            db.session.execute(db.text('SELECT 1'))
             print("Database connection successful!")
         except Exception as e:
             print(f"Database connection failed: {str(e)}")
