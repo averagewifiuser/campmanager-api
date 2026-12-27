@@ -15,9 +15,9 @@ def check_in(camper: Registration, arrived: bool, user) -> Registration:
     """Record that someone arrived, or undo it."""
     if arrived:
         camper.require_registered()
-        problem = _must_pay_first(camper.camp, camper.get_outstanding_balance())
-        if problem:
-            raise ConflictError(f'This camper {problem}')
+        owes = camper.get_outstanding_balance()
+        if _must_pay_first(camper.camp, owes):
+            raise ConflictError(f'This camper still owes GHS {owes:.2f}, and this camp checks in paid campers only')
     if camper.has_checked_in != arrived:
         _mark(camper, arrived, user)
         db.session.commit()
@@ -28,7 +28,8 @@ def check_in_many(camp_id: str, camper_ids: List[str], arrived: bool, user) -> D
     """
     Check in everyone chosen who may be checked in, and say who was left out and why.
 
-    People who are already marked keep the time and name they were first given.
+    People who are already marked keep the time and name they were first given. "changed" is
+    who this call marked, so that undoing it leaves everyone else alone.
     """
     campers = Registration.query.filter(
         Registration.camp_id == camp_id, Registration.id.in_(camper_ids)
@@ -37,7 +38,7 @@ def check_in_many(camp_id: str, camper_ids: List[str], arrived: bool, user) -> D
         raise NotFoundError('Some of those campers are not in this camp. Load the list again.')
     camp = Camp.query.filter_by(id=camp_id).one()
     paid = paid_by(set(camper_ids))
-    changed, skipped = 0, []
+    changed, skipped = [], []
     for camper in campers:
         owes = round(float(camper.total_amount) - paid[camper.id], 2)
         problem = _why_not(camper, camp, owes) if arrived else None
@@ -45,21 +46,21 @@ def check_in_many(camp_id: str, camper_ids: List[str], arrived: bool, user) -> D
             skipped.append({'id': camper.id, 'name': camper.full_name, 'reason': problem})
         elif camper.has_checked_in != arrived:
             _mark(camper, arrived, user)
-            changed += 1
+            changed.append(camper.id)
     db.session.commit()
     return {'changed': changed, 'skipped': skipped}
 
 
 def _why_not(camper: Registration, camp: Camp, owes: float) -> Optional[str]:
     if camper.status != Registration.REGISTERED:
-        return 'is not registered'
-    return _must_pay_first(camp, owes)
-
-
-def _must_pay_first(camp: Camp, owes: float) -> Optional[str]:
-    if owes > 0 and not camp.allow_unpaid_checkin:
-        return f'still owes GHS {owes:.2f}, and this camp checks in paid campers only'
+        return 'Not registered'
+    if _must_pay_first(camp, owes):
+        return f'Owes GHS {owes:.2f}. Paid campers only.'
     return None
+
+
+def _must_pay_first(camp: Camp, owes: float) -> bool:
+    return owes > 0 and not camp.allow_unpaid_checkin
 
 
 def _mark(camper: Registration, arrived: bool, user) -> None:

@@ -23,7 +23,6 @@ from .models import (
     Church,
     CustomField,
     Registration,
-    Room,
     RoomAllocation,
     paid_by,
     price_for,
@@ -166,7 +165,7 @@ def find_at_desk(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str,
     query = everyone.filter(Registration.status != Registration.CANCELLED, _matches(text))
     if filters.get('church_id'):
         query = query.filter_by(church_id=filters['church_id'])
-    return page.of(query.order_by(*_by_name()), camper_rows)
+    return page.of(query.order_by(Registration.has_checked_in, *_by_name()), camper_rows)
 
 
 def list_groups(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str, Any]:

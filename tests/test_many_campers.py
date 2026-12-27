@@ -50,6 +50,13 @@ def test_the_desk_says_how_many_match_and_every_one_can_be_reached(world, api):
     assert len({row['id'] for row in first['data'] + second['data']}) == 39
 
 
+def test_the_desk_puts_people_still_to_come_first(world, api):
+    waiting = world.add_camper(last_name='Mensah-Zed')
+    world.camper.has_checked_in = True
+    db.session.commit()
+    assert [row['id'] for row in api('GET', '/desk', {'q': 'mensah'})[1]['data']] == [waiting.id, world.camper.id]
+
+
 def test_the_desk_can_look_in_one_church(world, api):
     bethel = add_church(world, 'Bethel')
     theirs = world.add_camper(church_id=bethel.id)
@@ -102,7 +109,7 @@ def test_a_whole_church_is_checked_in_together_by_the_same_rules(world, api):
     pending = world.add_camper(owes='0', status='pending', surname='Pending')
     chosen = [world.camper.id, paid.id, early.id, pending.id]
     status, answer = api('POST', '/registrations/check-in', registration_ids=chosen, has_checked_in=True)
-    assert status == 200 and answer['data']['changed'] == 1
+    assert status == 200 and answer['data']['changed'] == [paid.id]
     reasons = {one['name']: one['reason'] for one in answer['data']['skipped']}
     assert set(reasons) == {'Ama Mensah', 'Pending Mensah'} and '100.00' in reasons['Ama Mensah']
     db.session.expire_all()
@@ -115,7 +122,8 @@ def test_a_whole_church_is_checked_in_together_by_the_same_rules(world, api):
 def test_a_mistaken_group_arrival_can_be_undone(world, api):
     ids = [world.camper.id, world.add_camper().id]
     for arrived in (True, False):
-        assert api('POST', '/registrations/check-in', registration_ids=ids, has_checked_in=arrived)[1]['data']['changed'] == 2
+        answer = api('POST', '/registrations/check-in', registration_ids=ids, has_checked_in=arrived)[1]['data']
+        assert set(answer['changed']) == set(ids)
     db.session.expire_all()
     assert world.camper.checked_in_at is None and not world.camper.has_checked_in
 

@@ -41,7 +41,7 @@ def add_camper(camp_id, json_data):
 
 @people_bp.get('/<camp_id>/desk')
 @people_bp.input(DeskQuery, location='query')
-@people_bp.doc(summary='Find campers at the desk', description='By scanned card, camper code, name or phone. One page, by family name')
+@people_bp.doc(summary='Find campers at the desk', description='By scanned card, camper code, name or phone. One page: people still to come first, then by family name')
 def find_at_desk(camp_id, query_data):
     page = Page.take(query_data)
     return people.find_at_desk(camp_id, query_data, page)
@@ -71,7 +71,7 @@ def check_in(registration_id, json_data):
 
 @people_bp.post('/<camp_id>/registrations/check-in')
 @people_bp.input(in_data(CheckInManySchema))
-@people_bp.doc(summary='Check many campers in or out', description='"skipped" says who was left out and why')
+@people_bp.doc(summary='Check many campers in or out', description='"changed" is who it marked, "skipped" is who was left out and why')
 def check_in_many(camp_id, json_data):
     data = json_data['data']
     return {'data': arrivals.check_in_many(camp_id, data['registration_ids'], data['has_checked_in'], g.current_user)}
