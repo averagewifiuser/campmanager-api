@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import func
 
 from app._shared.api_errors import NotFoundError
+from app._shared.paging import Page
 from app.extensions import db
 
 from .camper_lookup import camper_from_text
@@ -83,19 +84,17 @@ def meal_list(camp_id: str) -> List[Dict[str, Any]]:
     } for meal in meals]
 
 
-def served_to(camp_id: str, food_id: str) -> List[Dict[str, Any]]:
+def served_to(camp_id: str, food_id: str, page: Page) -> Dict[str, Any]:
     """Who has had this meal, latest first, so a mistake can be undone."""
-    rows = db.session.query(FoodAllocation, Registration).join(
+    query = db.session.query(FoodAllocation, Registration).join(
         Registration, Registration.id == FoodAllocation.registration_id
-    ).filter(
-        FoodAllocation.camp_id == camp_id, FoodAllocation.food_id == food_id
-    ).order_by(FoodAllocation.allocation_date.desc()).all()
-    return [{
+    ).filter(FoodAllocation.camp_id == camp_id, FoodAllocation.food_id == food_id).order_by(FoodAllocation.allocation_date.desc(), FoodAllocation.id)
+    return page.of(query, lambda plates: [{
         'id': plate.id,
-        'camper_name': f'{camper.surname} {camper.last_name}',
+        'camper_name': camper.full_name,
         'camper_code': camper.camper_code,
         'served_at': plate.allocation_date.isoformat(),
-    } for plate, camper in rows]
+    } for plate, camper in plates])
 
 
 def _day(moment: datetime) -> str:

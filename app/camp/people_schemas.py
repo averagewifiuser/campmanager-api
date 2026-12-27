@@ -9,6 +9,7 @@ SEXES = ('male', 'female', 'other')
 NAME = validate.Length(min=1, max=255)
 PHONE = validate.Length(min=1, max=20)
 MOST_IN_A_GROUP = 50
+MOST_CHOSEN = 2000
 
 
 class PersonSchema(Schema):
@@ -62,11 +63,31 @@ class CamperQuery(PageQuery):
     payment = fields.String(validate=validate.OneOf(('paid', 'owing')))
 
 
-class DeskQuery(Schema):
+    sort = fields.String(validate=validate.OneOf(('newest', 'name', 'church')))
+
+
+class DeskQuery(PageQuery):
     q = fields.String(required=True, validate=validate.Length(min=1, max=1000))
+    church_id = fields.String()
+
+
+class GroupQuery(PageQuery):
+    q = fields.String()
+    payment = fields.String(validate=validate.OneOf(('owing',)))
 
 
 class CheckInSchema(Schema):
+    has_checked_in = fields.Boolean(required=True)
+
+
+class ChosenCampersSchema(Schema):
+    """Campers someone ticked. Always a list of IDs, never "everyone", so nobody new is swept in."""
+    registration_ids = fields.List(
+        fields.String(), required=True, validate=validate.Length(min=1, max=MOST_CHOSEN)
+    )
+
+
+class CheckInManySchema(ChosenCampersSchema):
     has_checked_in = fields.Boolean(required=True)
 
 

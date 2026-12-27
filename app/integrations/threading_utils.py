@@ -1,73 +1,34 @@
-import threading
-import functools
+from concurrent.futures import Future, ThreadPoolExecutor
 from flask import current_app
-from typing import Callable, Any
+from typing import Callable
+
+
+# Enough to clear a thousand messages in minutes without swamping a small server
+SENDERS = 8
 
 
 class ThreadedNotificationService:
-    """Service for handling threaded notifications (SMS and Email)"""
-    
+    """Sends texts and emails in the background, a few at a time"""
+
     def __init__(self):
-        self._thread_pool = []
-    
-    def execute_in_thread(self, func: Callable, *args, **kwargs) -> threading.Thread:
-        """Execute a function in a separate thread"""
-        # Capture the Flask app instance before starting the thread
-        try:
-            app = current_app._get_current_object()
-        except RuntimeError:
-            # If we're not in an application context, try to get the app from the global registry
-            from flask import Flask
-            app = Flask.get_current_app() if hasattr(Flask, 'get_current_app') else None
-            if app is None:
-                # Last resort: import the app directly
-                from app import create_app
-                app = create_app()
-        
-        def wrapper():
-            try:
-                # Create a new application context for the thread using the captured app
-                with app.app_context():
+        self._senders = ThreadPoolExecutor(max_workers=SENDERS, thread_name_prefix='messages')
+
+    def execute_in_thread(self, func: Callable, *args, **kwargs) -> Future:
+        """Run this soon. The caller does not wait for it"""
+        app = current_app._get_current_object()
+
+        def send():
+            with app.app_context():
+                try:
                     func(*args, **kwargs)
-            except Exception as e:
-                # Use the app's logger if available, otherwise use print
-                if hasattr(app, 'logger'):
-                    app.logger.error(f"Error in threaded execution: {str(e)}")
-                else:
-                    print(f"Error in threaded execution: {str(e)}")
-        
-        thread = threading.Thread(target=wrapper)
-        thread.daemon = True  # Thread will die when main thread dies
-        thread.start()
-        
-        # Keep track of threads for cleanup
-        self._thread_pool.append(thread)
-        
-        # Clean up finished threads
-        self._cleanup_finished_threads()
-        
-        return thread
-    
-    def _cleanup_finished_threads(self):
-        """Remove finished threads from the pool"""
-        self._thread_pool = [t for t in self._thread_pool if t.is_alive()]
-    
-    def wait_for_all_threads(self, timeout: float = None):
-        """Wait for all threads to complete (useful for testing)"""
-        for thread in self._thread_pool:
-            thread.join(timeout=timeout)
+                except Exception as error:
+                    app.logger.error(f'Error in threaded execution: {error}')
+
+        return self._senders.submit(send)
 
 
 # Global instance
 threaded_service = ThreadedNotificationService()
-
-
-def threaded_notification(func: Callable) -> Callable:
-    """Decorator to make notification functions run in threads"""
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        return threaded_service.execute_in_thread(func, *args, **kwargs)
-    return wrapper
 
 
 def send_sms_threaded(sms_service, phone_number: str, message: str):

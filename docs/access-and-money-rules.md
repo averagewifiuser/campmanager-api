@@ -41,6 +41,8 @@ Tests: `test_share_out`, `test_an_overpayment_is_one_income_row_for_what_was_rec
 
 ## 6. A room and an arrival are separate facts
 
-Giving someone a bed does not check them in, and taking the bed away does not undo their arrival.
+Giving someone a bed does not check them in, and taking the bed away does not undo their arrival. This holds for one camper and for hundreds at once.
 
-Tests: `test_giving_someone_a_room_does_not_mean_they_arrived`, `test_taking_someone_out_of_a_room_does_not_undo_their_arrival`
+Checking in or placing many campers follows the same rules as doing it one at a time. A camp that checks in paid campers only still does, and a room never takes more people than it has beds.
+
+Tests: `test_giving_someone_a_room_does_not_mean_they_arrived`, `test_taking_someone_out_of_a_room_does_not_undo_their_arrival`, `test_a_whole_church_is_checked_in_together_by_the_same_rules`, `test_rooms_are_filled_for_everyone_or_no_one`

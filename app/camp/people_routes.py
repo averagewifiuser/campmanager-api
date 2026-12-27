@@ -3,16 +3,18 @@
 from flask import g
 
 from app._shared.blueprint import Blueprint
-from app._shared.paging import Page, PageQuery
+from app._shared.paging import Page
 from app._shared.schemas import in_data
 
-from . import people, sign_up, sign_up_messages
+from . import arrivals, people, sign_up, sign_up_messages
 from .models import Camp, Registration
 from .people_schemas import (
     CamperQuery,
     CancelSchema,
+    CheckInManySchema,
     CheckInSchema,
     DeskQuery,
+    GroupQuery,
     PersonEditSchema,
     PersonSchema,
 )
@@ -39,9 +41,10 @@ def add_camper(camp_id, json_data):
 
 @people_bp.get('/<camp_id>/desk')
 @people_bp.input(DeskQuery, location='query')
-@people_bp.doc(summary='Find campers at the desk', description='By scanned card, camper code, name or phone')
+@people_bp.doc(summary='Find campers at the desk', description='By scanned card, camper code, name or phone. One page, by family name')
 def find_at_desk(camp_id, query_data):
-    return {'data': people.find_at_desk(camp_id, query_data['q'])}
+    page = Page.take(query_data)
+    return people.find_at_desk(camp_id, query_data, page)
 
 
 @people_bp.get('/registrations/<registration_id>')
@@ -62,8 +65,22 @@ def edit_camper(registration_id, json_data):
 @people_bp.input(in_data(CheckInSchema))
 @people_bp.doc(summary='Check a camper in or out')
 def check_in(registration_id, json_data):
-    people.check_in(_find(registration_id), json_data['data']['has_checked_in'], g.current_user)
+    arrivals.check_in(_find(registration_id), json_data['data']['has_checked_in'], g.current_user)
     return _camper(registration_id)
+
+
+@people_bp.post('/<camp_id>/registrations/check-in')
+@people_bp.input(in_data(CheckInManySchema))
+@people_bp.doc(summary='Check many campers in or out', description='"skipped" says who was left out and why')
+def check_in_many(camp_id, json_data):
+    data = json_data['data']
+    return {'data': arrivals.check_in_many(camp_id, data['registration_ids'], data['has_checked_in'], g.current_user)}
+
+
+@people_bp.get('/<camp_id>/churches/progress')
+@people_bp.doc(summary='How far along each church is', description='Registered, arrived, without a room and still owing')
+def church_progress(camp_id):
+    return {'data': arrivals.church_progress(camp_id)}
 
 
 @people_bp.post('/registrations/<registration_id>/approve')
@@ -89,10 +106,11 @@ def restore(registration_id):
 
 
 @people_bp.get('/<camp_id>/groups')
-@people_bp.input(PageQuery, location='query')
-@people_bp.doc(summary='List groups that signed up together')
+@people_bp.input(GroupQuery, location='query')
+@people_bp.doc(summary='List groups that signed up together', description='Found by group, payer or member')
 def list_groups(camp_id, query_data):
-    return people.list_groups(camp_id, Page.take(query_data))
+    page = Page.take(query_data)
+    return people.list_groups(camp_id, query_data, page)
 
 
 @people_bp.get('/<camp_id>/waitlist')

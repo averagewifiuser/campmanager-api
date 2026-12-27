@@ -9,6 +9,7 @@ from app._shared.one_time_code import utc_now
 
 from app.integrations.messages import send_email, send_text
 
+from . import room_fill
 from .camp_setup import copy_setup, delete_unused_camp
 from .money import add_entry
 from .models import (
@@ -1752,7 +1753,7 @@ class RoomService:
     def get_camp_rooms(self, camp_id: str) -> List[Room]:
         """Get all rooms for a camp"""
         try:
-            return Room.query.filter_by(camp_id=camp_id).order_by(Room.hostel_name, Room.block, Room.room_number).all()
+            return room_fill.in_order(Room.query.filter_by(camp_id=camp_id))
         except SQLAlchemyError as e:
             current_app.logger.error(f"Database error in get_camp_rooms: {str(e)}")
             return []
@@ -1965,93 +1966,16 @@ class RoomAllocationService:
             return None
 
     def allocate_room(self, allocation_data: Dict[str, Any], allocated_by: str) -> List[RoomAllocation]:
-        """Allocate multiple registrations to a room"""
-        try:
-            # Validate required fields
-            required_fields = ["room_id", "registration_ids", "camp_id"]
-            for field in required_fields:
-                if field not in allocation_data or not allocation_data[field]:
-                    raise ValueError(f"Missing required field: {field}")
+        """Put campers in one room"""
+        return self.fill_rooms(allocation_data['camp_id'], [allocation_data], allocated_by, allocation_data.get('notes'))
 
-            # Lock the room so two people cannot both take the last bed
-            room = Room.query.filter_by(
-                id=allocation_data["room_id"]
-            ).populate_existing().with_for_update().first()
-            if not room:
-                raise ValueError("Room not found")
-
-            if room.camp_id != allocation_data["camp_id"]:
-                raise ValueError("Room does not belong to this camp")
-
-            if room.is_damaged:
-                raise ValueError("Cannot allocate to a damaged room")
-
-            # Get registrations and validate
-            registration_ids = allocation_data["registration_ids"]
-            if not isinstance(registration_ids, list) or len(registration_ids) == 0:
-                raise ValueError("At least one registration ID must be provided")
-
-            registrations = []
-            for reg_id in registration_ids:
-                registration = Registration.query.filter_by(
-                    id=reg_id, camp_id=allocation_data["camp_id"], status=Registration.REGISTERED
-                ).first()
-                if not registration:
-                    raise ValueError("One of those campers is not registered in this camp")
-                
-                # Check if registration already has an active allocation
-                existing_allocation = self.get_registration_allocation(reg_id, allocation_data["camp_id"])
-                if existing_allocation:
-                    raise ValueError(f"{registration.surname} {registration.last_name} already has a room")
-                
-                registrations.append(registration)
-
-            # Check room capacity
-            current_occupancy = room.get_current_occupancy()
-            available_capacity = room.get_available_capacity()
-            
-            if len(registrations) > available_capacity:
-                raise ValueError(f"Room has only {available_capacity} available spaces, but {len(registrations)} registrations were provided")
-
-            # Check gender compatibility
-            for registration in registrations:
-                if room.room_gender != "other" and registration.sex != "other":
-                    if room.room_gender != registration.sex:
-                        raise ValueError(f"Gender mismatch: Room is for {room.room_gender} but registration {registration.surname} {registration.last_name} is {registration.sex}")
-
-            # Create allocations
-            allocations = []
-            for registration in registrations:
-                allocation = RoomAllocation(
-                    room_id=allocation_data["room_id"],
-                    registration_id=registration.id,
-                    camp_id=allocation_data["camp_id"],
-                    allocated_by=allocated_by,
-                    notes=allocation_data.get("notes")
-                )
-                
-                db.session.add(allocation)
-                allocations.append(allocation)
-
-            db.session.commit()
-
-            # Send notifications to allocated campers
-            for allocation in allocations:
-                self._send_allocation_notification(allocation)
-
-            current_app.logger.info(f"Room allocated: {len(allocations)} registrations allocated to room {room.hostel_name} {room.block}-{room.room_number}")
-            return allocations
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in allocate_room: {str(e)}")
-            raise Exception("Failed to allocate room due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in allocate_room: {str(e)}")
-            raise Exception("Failed to allocate room")
+    def fill_rooms(self, camp_id: str, placements: List[Dict[str, Any]], allocated_by: str,
+                   notes: Optional[str] = None) -> List[RoomAllocation]:
+        """Put campers in rooms and tell each of them where they are staying"""
+        allocations = room_fill.place(camp_id, placements, allocated_by, notes)
+        for allocation in allocations:
+            self._send_allocation_notification(allocation)
+        return allocations
 
     def update_allocation(self, allocation_id: str, update_data: Dict[str, Any]) -> Optional[RoomAllocation]:
         """Update room allocation information"""

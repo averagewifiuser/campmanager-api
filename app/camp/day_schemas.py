@@ -3,6 +3,7 @@
 from apiflask import Schema
 from marshmallow import fields, validate
 
+from .people_schemas import ChosenCampersSchema
 from .program import SESSION_KINDS
 
 SHORT = validate.Length(min=1, max=100)
@@ -28,6 +29,20 @@ class RoomBatchSchema(Schema):
         fields.Nested(NewRoomSchema), required=True, validate=validate.Length(min=1, max=MOST_ROOMS)
     )
     preview = fields.Boolean(load_default=False)
+
+
+class SuggestRoomsSchema(ChosenCampersSchema):
+    hostel_name = fields.String(validate=SHORT, allow_none=True)
+
+
+class PlacementSchema(ChosenCampersSchema):
+    room_id = fields.String(required=True)
+
+
+class FillRoomsSchema(Schema):
+    rooms = fields.List(
+        fields.Nested(PlacementSchema), required=True, validate=validate.Length(min=1, max=MOST_ROOMS)
+    )
 
 
 class SessionSchema(Schema):

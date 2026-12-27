@@ -1,4 +1,4 @@
-"""Finding campers, and changing where they stand: approved, cancelled, arrived."""
+"""Finding campers, and changing where they stand: approved, cancelled, moved."""
 
 import secrets
 from datetime import timedelta
@@ -31,17 +31,24 @@ from .models import (
 from .people_models import RegistrationGroup, WaitlistEntry
 from .sign_up import places_left
 
-DESK_MATCHES = 10
-
-
 # --- Finding --------------------------------------------------------------------------
 
 def find_campers(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str, Any]:
-    """One page of campers, newest first."""
-    query = _filtered(camp_id, filters).order_by(
-        Registration.registration_date.desc(), Registration.id
-    )
+    """One page of campers, newest first unless another order is asked for."""
+    order = filters.pop('sort', None)
+    query = _filtered(camp_id, filters)
+    if order == 'church':
+        query = query.join(Church, Church.id == Registration.church_id).order_by(Church.name, Church.id, *_by_name())
+    elif order == 'name':
+        query = query.order_by(*_by_name())
+    else:
+        query = query.order_by(Registration.registration_date.desc(), Registration.id)
     return page.of(query, camper_rows)
+
+
+def _by_name():
+    """Family name first, as a printed list would be."""
+    return func.lower(Registration.last_name), func.lower(Registration.surname), Registration.id
 
 
 def with_registered_counts(camps: Iterable[Camp]) -> List[Dict[str, Any]]:
@@ -102,7 +109,7 @@ def camper_rows(campers: List[Registration]) -> List[Dict[str, Any]]:
     ids = [camper.id for camper in campers]
     paid = paid_by(ids)
     rooms = {
-        allocation.registration_id: _room_name(allocation.room)
+        allocation.registration_id: allocation.room.full_name
         for allocation in _active_rooms().filter(RoomAllocation.registration_id.in_(ids)).options(
             db.joinedload(RoomAllocation.room)
         )
@@ -147,26 +154,39 @@ def _names(model, ids: Iterable[str]) -> Dict[str, str]:
     return dict(db.session.query(model.id, model.name).filter(model.id.in_(ids)).all())
 
 
-def _room_name(room: Room) -> str:
-    return ', '.join(part for part in (room.hostel_name, room.block, f'Room {room.room_number}') if part)
-
-
-def find_at_desk(camp_id: str, text: str) -> List[Dict[str, Any]]:
+def find_at_desk(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str, Any]:
     """Campers matching a scan, a code, a name or a phone. A scan or code gives exactly one."""
+    text = filters['q']
+    everyone = Registration.query.filter_by(camp_id=camp_id)
     exact = camper_from_text(text, [camp_id])
     if exact:
-        return camper_rows([exact])
+        return page.of(everyone.filter_by(id=exact.id), camper_rows)
     if text.strip().startswith('{') or '://' in text:
-        return []
-    matches = Registration.query.filter_by(camp_id=camp_id).filter(
-        Registration.status != Registration.CANCELLED, _matches(text)
-    ).order_by(Registration.surname, Registration.last_name).limit(DESK_MATCHES)
-    return camper_rows(matches.all())
+        return page.of(everyone.filter(db.false()), camper_rows)
+    query = everyone.filter(Registration.status != Registration.CANCELLED, _matches(text))
+    if filters.get('church_id'):
+        query = query.filter_by(church_id=filters['church_id'])
+    return page.of(query.order_by(*_by_name()), camper_rows)
 
 
-def list_groups(camp_id: str, page: Page) -> Dict[str, Any]:
-    query = RegistrationGroup.query.filter_by(camp_id=camp_id).order_by(RegistrationGroup.created_at.desc())
-    return page.of(query, lambda groups: [_group_view(group) for group in groups])
+def list_groups(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str, Any]:
+    """Groups, newest first. Found by their name, their payer or anyone in them."""
+    query = RegistrationGroup.query.filter_by(camp_id=camp_id)
+    members = Registration.query.filter(
+        Registration.camp_id == camp_id, Registration.group_id.isnot(None), Registration.status != Registration.CANCELLED
+    )
+    if filters.get('q'):
+        text = filters['q']
+        query = query.filter(db.or_(
+            RegistrationGroup.name.icontains(text, autoescape=True),
+            RegistrationGroup.payer_name.icontains(text, autoescape=True),
+            RegistrationGroup.id.in_(members.filter(_matches(text)).with_entities(Registration.group_id)),
+        ))
+    if filters.get('payment') == 'owing':
+        still_owes = members.filter(Registration.id.in_(_owing(members)))
+        query = query.filter(RegistrationGroup.id.in_(still_owes.with_entities(Registration.group_id)))
+    return page.of(query.order_by(RegistrationGroup.created_at.desc(), RegistrationGroup.id),
+                   lambda groups: [_group_view(group) for group in groups])
 
 
 def _group_view(group: RegistrationGroup) -> Dict[str, Any]:
@@ -205,22 +225,6 @@ def _change_category(camper: Registration, category_id: str) -> None:
     camper.total_amount = price_for(camper.camp, category, camper.registration_link)
     record_change('camper.category', camper, before=before,
                   after={'category': category.name, 'total_amount': camper.total_amount})
-
-
-def check_in(camper: Registration, arrived: bool, user) -> Registration:
-    """Record that someone arrived, or undo it."""
-    if arrived:
-        camper.require_registered()
-        owes = camper.get_outstanding_balance()
-        if owes > 0 and not camper.camp.allow_unpaid_checkin:
-            raise ConflictError(f'This camper still owes GHS {owes:.2f}, and this camp checks in paid campers only')
-    if camper.has_checked_in != arrived:
-        camper.has_checked_in = arrived
-        camper.checked_in_at = utc_now() if arrived else None
-        camper.checked_in_by = user.id if arrived else None
-        record_change('camper.check_in' if arrived else 'camper.check_out', camper)
-        db.session.commit()
-    return camper
 
 
 def approve(camper: Registration) -> Registration:

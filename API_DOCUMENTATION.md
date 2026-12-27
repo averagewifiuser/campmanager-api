@@ -138,10 +138,12 @@ The source is `app/_shared/access.py`. A new route needs a rule there and a line
 
 | Route | Who |
 |---|---|
+| `GET /camps/<camp_id>/churches/progress` | `registrations` or `check_in` |
 | `GET /camps/<camp_id>/desk` | `registrations` or `check_in` or `payments` or `pledges` or `purchases` or `room_allocations` or `food_allocations` |
 | `GET /camps/<camp_id>/groups` | `registrations` or `payments` |
 | `GET /camps/<camp_id>/registrations` | `registrations` or `check_in` or `payments` or `pledges` or `purchases` or `room_allocations` or `food_allocations` |
 | `POST /camps/<camp_id>/registrations` | `registrations` |
+| `POST /camps/<camp_id>/registrations/check-in` | `registrations` or `check_in` |
 | `GET /camps/<camp_id>/waitlist` | `registrations` |
 | `DELETE /camps/<camp_id>/waitlist/<entry_id>` | `registrations` |
 | `POST /camps/<camp_id>/waitlist/<entry_id>/offer` | `registrations` |
@@ -180,6 +182,8 @@ The source is `app/_shared/access.py`. A new route needs a rule there and a line
 | `POST /camps/<camp_id>/program` | Managers |
 | `PUT /camps/<camp_id>/program/<session_id>` | Managers |
 | `DELETE /camps/<camp_id>/program/<session_id>` | Managers |
+| `POST /camps/<camp_id>/room-allocations/batch` | `room_allocations` |
+| `POST /camps/<camp_id>/room-allocations/suggest` | `room_allocations` |
 | `POST /camps/<camp_id>/rooms/batch` | `rooms` |
 
 ### Camps, set-up, shop, pledges and rooms

@@ -308,6 +308,10 @@ class Registration(HasOneTimeCode, BaseModel):
         """What this camper has paid. See paid_by for how shared payments are split."""
         return paid_by([self.id])[self.id]
 
+    @property
+    def full_name(self) -> str:
+        return ' '.join(part for part in (self.surname, self.middle_name, self.last_name) if part)
+
     def require_registered(self):
         """Refuse to act on someone who is waiting for approval or has cancelled."""
         if self.status != self.REGISTERED:
@@ -619,6 +623,10 @@ class Room(BaseModel):
 
     def __repr__(self):
         return f"<Room {self.hostel_name} {self.block}-{self.room_number}>"
+
+    @property
+    def full_name(self) -> str:
+        return ', '.join(part for part in (self.hostel_name, self.block, f'Room {self.room_number}') if part)
 
     def get_current_occupancy(self):
         """Get current number of campers allocated to this room"""
