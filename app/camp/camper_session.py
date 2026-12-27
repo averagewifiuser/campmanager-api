@@ -14,6 +14,8 @@ from app._shared.access import CAMPER_TOKEN
 from app._shared.one_time_code import issue_code, use_code
 
 from .models import Camp, Registration
+from .people import camper_rows
+from .program import list_sessions
 
 SESSION_LENGTH = timedelta(hours=2)
 
@@ -66,6 +68,8 @@ def camper_view(registration: Registration) -> Dict[str, Any]:
     record['payments'] = [_payment_view(payment) for payment in registration.payments]
     record['church'] = registration.church.to_dict()
     record['category_name'] = registration.category.name
+    record['room'] = camper_rows([registration])[0]['room']
+    record['program'] = list_sessions(camp.id)
     record['camp'] = {
         'id': camp.id,
         'name': camp.name,

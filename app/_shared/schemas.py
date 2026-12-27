@@ -81,3 +81,9 @@ class PaginatedResponseSchema(Schema):
 class PaginatedResponseWrapperSchema(Schema):
     """Wrapper for paginated responses"""
     data = fields.Nested(PaginatedResponseSchema, required=True)
+
+def in_data(schema, **options):
+    """Every request body wraps its fields in 'data'."""
+    return Schema.from_dict(
+        {'data': fields.Nested(schema(**options), required=True)}, name=f'{schema.__name__}Request'
+    )

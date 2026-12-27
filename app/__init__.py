@@ -146,6 +146,14 @@ def register_blueprints(app: APIFlask):
     from .camp.public_routes import public_bp
     app.register_blueprint(public_bp)
 
+    # Campers, the desk, groups and the waitlist
+    from .camp.people_routes import people_bp
+    app.register_blueprint(people_bp)
+
+    # Overview, meals, rooms in bulk and the program
+    from .camp.day_routes import day_bp
+    app.register_blueprint(day_bp)
+
     # A camper's own registration
     from .camp.camper_routes import camper_bp
     app.register_blueprint(camper_bp)

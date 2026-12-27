@@ -1,6 +1,8 @@
 from apiflask import Schema
 from marshmallow import ValidationError, fields, validate, validates_schema
 
+
+
 from .jobs import JOB_PERMISSIONS, PAGE_PERMISSIONS
 from .models import MANAGER
 
@@ -8,13 +10,6 @@ CUSTOM_JOB = 'custom'
 CAMP_JOBS = [*JOB_PERMISSIONS, CUSTOM_JOB]
 NAME = validate.Length(min=2, max=255)
 PLACE = validate.Length(max=255)
-
-
-def in_data(schema):
-    """Every request body wraps its fields in 'data'"""
-    return Schema.from_dict(
-        {'data': fields.Nested(schema, required=True)}, name=f'{schema.__name__}Request'
-    )
 
 
 class SettingsSchema(Schema):

@@ -1,17 +1,15 @@
 from flask import current_app, g, request
 from app._shared.blueprint import Blueprint
 
-from .models import Camp, Church, Category, CustomField, RegistrationLink, Registration, Payment, Pledge
+from .models import Registration
 from .schemas import (
     # Camp schemas
     CampCreateRequestSchema,
     CampUpdateRequestSchema,
     CampResponseWrapperSchema,
     CampListResponseWrapperSchema,
-    CampStatsResponseWrapperSchema,
     
     # Church schemas
-    ChurchResponseWrapperSchema,
     ChurchListResponseWrapperSchema,
     
     # Category schemas
@@ -32,15 +30,7 @@ from .schemas import (
     RegistrationLinkResponseWrapperSchema,
     RegistrationLinkListResponseWrapperSchema,
     
-    # Registration schemas
-    RegistrationCreateRequestSchema,
-    RegistrationUpdateRequestSchema,
-    RegistrationResponseWrapperSchema,
-    RegistrationListResponseWrapperSchema,
-    RegistrationFormResponseWrapperSchema,
 
-    PaymentStatusRequestSchema,
-    QrDecodeRequestSchema,
 
     # Inventory Schemas
     InventoryRequestWrapperSchema,
@@ -61,9 +51,6 @@ from .schemas import (
     PledgeFulfillmentResponseWrapperSchema,
     PledgeFulfillmentListResponseWrapperSchema,
     
-    # Check-in Schemas
-    CheckedInRequestWrapperSchema,
-    RegistrationsQuerySchema,
     
     # Room schemas
     RoomCreateRequestSchema,
@@ -83,23 +70,16 @@ from .schemas import (
     FoodResponseWrapperSchema,
     FoodListResponseWrapperSchema,
     
-    # Food Allocation schemas
-    FoodAllocationCreateRequestSchema,
-    FoodAllocationResponseWrapperSchema,
-    FoodAllocationListResponseWrapperSchema,
-    BulkFoodAllocationRequestSchema,
 
     EmailQrSchema
 )
 from app._shared.schemas import SuccessMessageWrapperSchema
 from app.organisation.access import managed_organisations, open_camps
 from app.organisation.churches import list_churches
-from ..extensions import limiter
-from .public_routes import SIGN_UP_LIMIT
 from .camper_lookup import camper_from_text
 from .qr_email import send_qr_card
-from .services import CampService, CategoryService, CustomFieldService, RegistrationLinkService, RegistrationService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
-from .._shared.access import CAMPER_READERS, allow, require_camp_access
+from .services import CampService, CategoryService, CustomFieldService, RegistrationLinkService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
+from .._shared.access import allow, require_camp_access
 from .._shared.api_errors import APIError, ConflictError, NotFoundError, ValidationError
 from .._shared.auth import get_current_user
 
@@ -112,7 +92,6 @@ camp_service = CampService()
 category_service = CategoryService()
 custom_field_service = CustomFieldService()
 registration_link_service = RegistrationLinkService()
-registration_service = RegistrationService()
 inventory_service = InventoryService()
 purchase_service = PurchaseService()
 pledge_service = PledgeService()
@@ -223,232 +202,6 @@ def get_registration_link(link_id):
 # =============================================================================
 # INDIVIDUAL REGISTRATION ROUTES
 # =============================================================================
-
-@camp_bp.get('/registrations/<registration_id>')
-@camp_bp.output(RegistrationResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get registration details',
-    description='Get details of a specific registration'
-)
-def get_registration(registration_id):
-    """Get registration details"""
-    try:
-        # Verify user owns the camp that owns this registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-
-        registration_data = registration.to_dict(include_payments=True)
-        registration_data['church'] = registration.church.to_dict()
-        
-        return {
-            'data': registration_data
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get registration error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_REGISTRATION_ERROR',
-                'message': 'Failed to retrieve registration',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.put('/registrations/<registration_id>')
-@camp_bp.input(RegistrationUpdateRequestSchema)
-@camp_bp.output(RegistrationResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Update registration',
-    description='Update registration details'
-)
-def update_registration(registration_id, json_data):
-    """Update registration"""
-    try:
-        # Verify user owns the camp that owns this registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-        
-        update_data = json_data['data']
-        updated_registration = registration_service.update_registration(registration_id, update_data)
-        
-        return {
-            'data': updated_registration.to_dict()
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Update registration error: {str(e)}")
-        return {
-            'data': {
-                'code': 'UPDATE_REGISTRATION_ERROR',
-                'message': 'Failed to update registration',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.delete('/registrations/<registration_id>')
-@camp_bp.output(SuccessMessageWrapperSchema)
-@camp_bp.doc(
-    summary='Cancel registration',
-    description='Cancel/delete a registration'
-)
-def cancel_registration(registration_id):
-    """Cancel registration"""
-    try:
-        # Verify user owns the camp that owns this registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-        
-        success = registration_service.cancel_registration(registration_id)
-        if not success:
-            return {
-                'data': {
-                    'code': 'CANCEL_FAILED',
-                    'message': 'Failed to cancel registration',
-                    'details': None
-                }
-            }, 400
-        
-        return {
-            'data': {
-                'message': 'Registration cancelled successfully'
-            }
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Cancel registration error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CANCEL_REGISTRATION_ERROR',
-                'message': 'Failed to cancel registration',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.patch('/registrations/<registration_id>/payment')
-@camp_bp.input(PaymentStatusRequestSchema)
-@camp_bp.output(RegistrationResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Update payment status',
-    description='Mark registration as paid/unpaid'
-)
-def update_payment_status(registration_id, json_data):
-    """Update payment status"""
-    try:
-        # Verify user owns the camp that owns this registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-        
-        payment_data = json_data['data']
-        updated_registration = registration_service.update_payment_status(registration_id, payment_data)
-        
-        return {
-            'data': updated_registration.to_dict()
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Update payment status error: {str(e)}")
-        return {
-            'data': {
-                'code': 'UPDATE_PAYMENT_ERROR',
-                'message': 'Failed to update payment status',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.patch('/registrations/<registration_id>/checkin')
-@camp_bp.input(CheckedInRequestWrapperSchema)
-@camp_bp.output(RegistrationResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Update check-in status',
-    description='Mark registration as checked in/out'
-)
-def update_checkin_status(registration_id, json_data):
-    """Update check-in status"""
-    try:
-        # Verify user owns the camp that owns this registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-        
-        checkin_data = json_data['data']
-        updated_registration = registration_service.update_checkin_status(registration_id, checkin_data)
-        
-        return {
-            'data': updated_registration.to_dict()
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Update check-in status error: {str(e)}")
-        return {
-            'data': {
-                'code': 'UPDATE_CHECKIN_ERROR',
-                'message': 'Failed to update check-in status',
-                'details': None
-            }
-        }, 500
-
 
 @camp_bp.put('/registration-links/<link_id>')
 @camp_bp.input(RegistrationLinkUpdateRequestSchema)
@@ -837,44 +590,6 @@ def delete_camp(camp_id):
         }, 500
 
 
-@camp_bp.get('/<camp_id>/stats')
-@camp_bp.output(CampStatsResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camp statistics',
-    description='Get registration and financial statistics for a camp'
-)
-def get_camp_stats(camp_id):
-    """Get camp statistics"""
-    try:
-        stats = camp_service.get_camp_stats(camp_id)
-        
-        if not stats:
-            return {
-                'data': {
-                    'code': 'CAMP_NOT_FOUND',
-                    'message': 'Camp not found',
-                    'details': None
-                }
-            }, 404
-        
-        if not g.current_grant.allows(allow('payments', 'financials')):
-            stats.pop('total_revenue')
-
-        return {
-            'data': stats
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get camp stats error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_STATS_ERROR',
-                'message': 'Failed to retrieve camp statistics',
-                'details': None
-            }
-        }, 500
-
-
 # =============================================================================
 # CHURCH ROUTES
 # =============================================================================
@@ -1173,107 +888,6 @@ def create_registration_link(camp_id, json_data):
 # =============================================================================
 # REGISTRATION ROUTES (Public & Private)
 # =============================================================================
-
-@camp_bp.get('/<camp_id>/register')
-@camp_bp.output(RegistrationFormResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get general registration form',
-    description='Get registration form structure for general access (all categories)'
-)
-def get_registration_form(camp_id):
-    """Get general registration form structure"""
-    try:
-        form_data = registration_service.get_registration_form(camp_id)
-        
-        if not form_data:
-            return {
-                'data': {
-                    'code': 'CAMP_NOT_FOUND',
-                    'message': 'Camp not found or registration not available',
-                    'details': None
-                }
-            }, 404
-        
-        return {
-            'data': form_data
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get registration form error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FORM_ERROR',
-                'message': 'Failed to retrieve registration form',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.post('/<camp_id>/register')
-@limiter.limit(SIGN_UP_LIMIT)
-@camp_bp.input(RegistrationCreateRequestSchema)
-@camp_bp.output(RegistrationResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Submit general registration',
-    description='Submit registration for general access (all categories available)'
-)
-def submit_registration(camp_id, json_data):
-    """Submit general registration"""
-    try:
-        registration_data = json_data['data']
-        registration_data['camp_id'] = camp_id
-        
-        new_registration = registration_service.create_registration(registration_data)
-        
-        return {
-            'data': new_registration.to_dict()
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Submit registration error: {str(e)}")
-        return {
-            'data': {
-                'code': 'REGISTRATION_ERROR',
-                'message': 'Failed to submit registration',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.get('/<camp_id>/registrations')
-@camp_bp.input(RegistrationsQuerySchema, location='query')
-@camp_bp.output(RegistrationListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camp registrations',
-    description='Get all registrations for a camp (Manager only)'
-)
-def get_registrations(camp_id, query_data):
-    """Get all registrations for camp"""
-    try:
-        registrations = registration_service.get_camp_registrations(camp_id, **query_data)
-        
-        return {
-            'data': [reg.to_dict() for reg in registrations]
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get registrations error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_REGISTRATIONS_ERROR',
-                'message': 'Failed to retrieve registrations',
-                'details': None
-            }
-        }, 500
-
 
 # =============================================================================
 # INVENTORY ROUTES
@@ -2274,33 +1888,6 @@ def delete_room(room_id):
         }, 500
 
 
-@camp_bp.get('/<camp_id>/rooms/available')
-@camp_bp.output(RoomListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get available rooms',
-    description='Get all available rooms for a camp with optional gender filter'
-)
-def get_available_rooms(camp_id):
-    """Get available rooms for camp"""
-    try:
-        gender = request.args.get('gender')
-        rooms = room_service.get_available_rooms(camp_id, gender)
-        
-        return {
-            'data': [room.to_dict() for room in rooms]
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get available rooms error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_AVAILABLE_ROOMS_ERROR',
-                'message': 'Failed to retrieve available rooms',
-                'details': None
-            }
-        }, 500
-
-
 # =============================================================================
 # ROOM ALLOCATION ROUTES
 # =============================================================================
@@ -2704,178 +2291,9 @@ def delete_food(food_id):
         }, 500
 
 
-@camp_bp.get('/<camp_id>/foods/stats')
-@camp_bp.doc(
-    summary='Get food allocation statistics',
-    description='Get food items with allocation statistics for a camp'
-)
-def get_food_stats(camp_id):
-    """Get food allocation statistics for camp"""
-    try:
-        food_stats = food_service.get_food_with_allocation_stats(camp_id)
-        
-        return {
-            'data': food_stats
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get food stats error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FOOD_STATS_ERROR',
-                'message': 'Failed to retrieve food statistics',
-                'details': None
-            }
-        }, 500
-
-
 # =============================================================================
 # FOOD ALLOCATION ROUTES
 # =============================================================================
-
-@camp_bp.get('/<camp_id>/food-allocations')
-@camp_bp.output(FoodAllocationListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camp food allocations',
-    description='Get all food allocations for a camp (Manager only)'
-)
-def get_camp_food_allocations(camp_id):
-    """Get all food allocations for camp"""
-    try:
-        food_category = request.args.get('category')
-        allocations = food_allocation_service.get_camp_allocations(camp_id, food_category)
-        
-        return {
-            'data': [allocation.to_dict() for allocation in allocations]
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get food allocations error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FOOD_ALLOCATIONS_ERROR',
-                'message': 'Failed to retrieve food allocations',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.post('/<camp_id>/food-allocations')
-@camp_bp.input(FoodAllocationCreateRequestSchema)
-# @camp_bp.output(FoodAllocationResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Allocate food',
-    description='Allocate food to a camper registration'
-)
-def allocate_food(camp_id, json_data):
-    """Allocate food to camper"""
-    try:
-        allocation_data = json_data['data']
-        allocation_data['camp_id'] = camp_id
-        
-        user = get_current_user()
-        new_allocation = food_allocation_service.allocate_food(allocation_data, str(user.id))
-        
-        return {
-            'data': new_allocation.to_dict()
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Allocate food error: {str(e)}")
-        return {
-            'data': {
-                'code': 'ALLOCATE_FOOD_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.post('/<camp_id>/food-allocations/bulk')
-@camp_bp.input(BulkFoodAllocationRequestSchema)
-@camp_bp.output(FoodAllocationListResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Bulk allocate food',
-    description='Allocate food to multiple camper registrations'
-)
-def bulk_allocate_food(camp_id, json_data):
-    """Bulk allocate food to multiple campers"""
-    try:
-        allocation_data = json_data['data']
-        allocation_data['camp_id'] = camp_id
-        
-        user = get_current_user()
-        
-        # Check if allocating by category
-        if 'category_id' in allocation_data and allocation_data['category_id']:
-            new_allocations = food_allocation_service.allocate_food_by_category(allocation_data, str(user.id))
-        else:
-            new_allocations = food_allocation_service.bulk_allocate_food(allocation_data, str(user.id))
-        
-        return {
-            'data': [allocation.to_dict() for allocation in new_allocations]
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Bulk allocate food error: {str(e)}")
-        return {
-            'data': {
-                'code': 'BULK_ALLOCATE_FOOD_ERROR',
-                'message': 'Failed to bulk allocate food',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.get('/food-allocations/<allocation_id>')
-@camp_bp.output(FoodAllocationResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get food allocation details',
-    description='Get details of a specific food allocation'
-)
-def get_food_allocation(allocation_id):
-    """Get food allocation details"""
-    try:
-        allocation = food_allocation_service.get_allocation_by_id(allocation_id)
-        if not allocation:
-            return {
-                'data': {
-                    'code': 'ALLOCATION_NOT_FOUND',
-                    'message': 'Food allocation not found',
-                    'details': None
-                }
-            }, 404
-        
-        return {
-            'data': allocation.to_dict()
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get food allocation error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FOOD_ALLOCATION_ERROR',
-                'message': 'Failed to retrieve food allocation',
-                'details': None
-            }
-        }, 500
-
 
 @camp_bp.delete('/food-allocations/<allocation_id>')
 @camp_bp.output(SuccessMessageWrapperSchema)
@@ -2923,173 +2341,9 @@ def deallocate_food(allocation_id):
         }, 500
 
 
-@camp_bp.get('/<camp_id>/food-allocations/daily-summary')
-@camp_bp.doc(
-    summary='Get daily food allocation summary',
-    description='Get daily food allocation summary for a camp'
-)
-def get_daily_food_summary(camp_id):
-    """Get daily food allocation summary for camp"""
-    try:
-        date_str = request.args.get('date')
-        if not date_str:
-            from datetime import datetime
-            date = datetime.now()
-        else:
-            from datetime import datetime
-            date = datetime.fromisoformat(date_str)
-        
-        summary = food_allocation_service.get_daily_allocation_summary(camp_id, date)
-        
-        return {
-            'data': summary
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get daily food summary error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_DAILY_SUMMARY_ERROR',
-                'message': 'Failed to retrieve daily food summary',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.get('/registrations/<registration_id>/food-allocations')
-@camp_bp.output(FoodAllocationListResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Get camper food allocations',
-    description='Get all food allocations for a specific camper'
-)
-def get_camper_food_allocations(registration_id):
-    """Get all food allocations for a specific camper"""
-    try:
-        camp_id = g.camp_id
-        
-        allocations = food_allocation_service.get_registration_allocations(registration_id, camp_id)
-        
-        return {
-            'data': [allocation.to_dict() for allocation in allocations]
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get camper food allocations error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_CAMPER_FOOD_ALLOCATIONS_ERROR',
-                'message': 'Failed to retrieve camper food allocations',
-                'details': None
-            }
-        }, 500
-
-
 # =============================================================================
 # QR CODE ROUTES
 # =============================================================================
-
-@camp_bp.get('/registrations/<registration_id>/qr-code')
-@camp_bp.doc(
-    summary='Generate QR code for camper',
-    description='Generate QR code for a fully paid camper registration'
-)
-def generate_camper_qr_code(registration_id):
-    """Generate QR code for a camper registration"""
-    try:
-        from app.integrations.qr_service import qr_service
-        
-        # Get registration
-        registration = registration_service.get_registration_by_id(registration_id)
-        if not registration:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_NOT_FOUND',
-                    'message': 'Registration not found',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if registration is fully paid
-        if not registration.is_fully_paid():
-            return {
-                'data': {
-                    'code': 'PAYMENT_INCOMPLETE',
-                    'message': 'QR code is only available for fully paid registrations',
-                    'details': {
-                        'outstanding_balance': float(registration.get_outstanding_balance()),
-                        'total_amount': float(registration.total_amount),
-                        'total_paid': registration.get_total_payments()
-                    }
-                }
-            }, 400
-        
-        # Generate QR codes in different formats
-        qr_code_base64 = qr_service.generate_camper_qr_code(
-            str(registration.id), 
-            registration.camper_code, 
-            'base64'
-        )
-        
-        qr_code_svg = qr_service.generate_camper_qr_code(
-            str(registration.id), 
-            registration.camper_code, 
-            'svg'
-        )
-        
-        qr_code_html = qr_service.generate_camper_qr_code(
-            str(registration.id), 
-            registration.camper_code, 
-            'html'
-        )
-        
-        camper_name = f"{registration.surname} {registration.last_name}"
-        
-        return {
-            'data': {
-                'qr_code_base64': qr_code_base64,
-                'qr_code_svg': qr_code_svg,
-                'qr_code_html': qr_code_html,
-                'camper_id': str(registration.id),
-                'camper_code': registration.camper_code,
-                'camper_name': camper_name
-            }
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Generate QR code error: {str(e)}")
-        return {
-            'data': {
-                'code': 'QR_CODE_GENERATION_ERROR',
-                'message': 'Failed to generate QR code',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.post('/qr-code/decode')
-@camp_bp.input(QrDecodeRequestSchema)
-@camp_bp.doc(
-    summary='Decode QR code data',
-    description='Decode QR code data and return camper information'
-)
-def decode_qr_code(json_data):
-    """Decode QR code data and return camper information"""
-    member_of = [camp['id'] for camp in open_camps(get_current_user())]
-    registration = camper_from_text(json_data['data']['qr_data'], member_of)
-    if registration is None:
-        raise NotFoundError('No camper in your camps matches that code')
-    require_camp_access(registration.camp_id, allow(*CAMPER_READERS))
-    record = registration.to_dict(include_payments=True)
-    record['church'] = registration.church.to_dict()
-    return {
-        'data': {
-            'camper_id': registration.id,
-            'camper_code': registration.camper_code,
-            'type': 'camper_identification',
-            'registration': record
-        }
-    }, 200
-
 
 # =============================================================================
 # QR EMAIL ROUTE

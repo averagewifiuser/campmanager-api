@@ -1,6 +1,5 @@
 """Adding people to an organisation, giving them jobs, and taking access away."""
 
-from datetime import date
 from typing import Any, Dict, List, Optional
 
 from flask import current_app

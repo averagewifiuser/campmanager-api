@@ -112,11 +112,10 @@ ACCESS_RULES = {
     'organisation.delete_church': ORGANISATION_MANAGER,
 
     # Public sign-up, then the camper's own record
-    'public.get_registration_form_by_token': PUBLIC,
-    'public.submit_registration_by_token': PUBLIC,
-    'public.check_registration_link': PUBLIC,
-    'camp.get_registration_form': PUBLIC,
-    'camp.submit_registration': PUBLIC,
+    'public.get_form': PUBLIC,
+    'public.submit': PUBLIC,
+    'public.join_waitlist': PUBLIC,
+    'public.get_program': PUBLIC,
     'camper.request_otp': PUBLIC,
     'camper.verify_otp': PUBLIC,
     'camper.get_registration': OWN_RECORD,
@@ -130,7 +129,11 @@ ACCESS_RULES = {
     'camp.get_camp': MEMBER,
     'camp.update_camp': MANAGER,
     'camp.delete_camp': MANAGER,
-    'camp.get_camp_stats': MEMBER,
+    'day.get_overview': MEMBER,
+    'day.list_sessions': MEMBER,
+    'day.add_session': MANAGER,
+    'day.edit_session': MANAGER,
+    'day.delete_session': MANAGER,
     'camp.get_churches': MEMBER,
     'camp.get_categories': MEMBER,
     'camp.create_category': MANAGER,
@@ -148,15 +151,20 @@ ACCESS_RULES = {
     'camp.delete_registration_link': MANAGER,
 
     # Campers
-    'camp.get_registrations': allow(*CAMPER_READERS),
-    'camp.get_registration': allow(*CAMPER_READERS),
-    'camp.update_registration': allow('registrations'),
-    'camp.cancel_registration': allow('registrations'),
-    'camp.update_checkin_status': allow('registrations', 'check_in'),
-    'camp.update_payment_status': allow('payments'),
-    'camp.generate_camper_qr_code': allow('registrations'),
-    # These two name the camper in the body, so the view calls require_camp_access itself.
-    'camp.decode_qr_code': SIGNED_IN,
+    'people.list_campers': allow(*CAMPER_READERS),
+    'people.find_at_desk': allow(*CAMPER_READERS),
+    'people.get_camper': allow(*CAMPER_READERS),
+    'people.add_camper': allow('registrations'),
+    'people.edit_camper': allow('registrations'),
+    'people.approve': allow('registrations'),
+    'people.cancel': allow('registrations'),
+    'people.restore': allow('registrations'),
+    'people.check_in': allow('registrations', 'check_in'),
+    'people.list_groups': allow('registrations', 'payments'),
+    'people.list_waitlist': allow('registrations'),
+    'people.offer_place': allow('registrations'),
+    'people.remove_from_waitlist': allow('registrations'),
+    # Names the camper in the body, so the view calls require_camp_access itself.
     'camp.email_qr_code': SIGNED_IN,
 
     # Money
@@ -200,9 +208,9 @@ ACCESS_RULES = {
 
     # Rooms
     'camp.get_camp_rooms': allow('rooms', 'room_allocations'),
-    'camp.get_available_rooms': allow('rooms', 'room_allocations'),
     'camp.get_room': allow('rooms', 'room_allocations'),
     'camp.create_room': allow('rooms'),
+    'day.add_room_batch': allow('rooms'),
     'camp.update_room': allow('rooms'),
     'camp.delete_room': allow('rooms'),
     'camp.get_camp_room_allocations': allow('rooms', 'room_allocations'),
@@ -214,16 +222,12 @@ ACCESS_RULES = {
     # Meals
     'camp.get_camp_foods': allow('food', 'food_allocations'),
     'camp.get_food': allow('food', 'food_allocations'),
-    'camp.get_food_stats': allow('food', 'food_allocations'),
     'camp.create_food': allow('food'),
     'camp.update_food': allow('food'),
     'camp.delete_food': allow('food'),
-    'camp.get_camp_food_allocations': allow('food', 'food_allocations'),
-    'camp.get_daily_food_summary': allow('food', 'food_allocations'),
-    'camp.get_camper_food_allocations': allow('food', 'food_allocations'),
-    'camp.allocate_food': allow('food_allocations'),
-    'camp.bulk_allocate_food': allow('food_allocations'),
-    'camp.get_food_allocation': _food_allocation('food', 'food_allocations'),
+    'day.list_meals': allow('food', 'food_allocations'),
+    'day.list_served': allow('food', 'food_allocations'),
+    'day.serve_meal': allow('food_allocations'),
     'camp.deallocate_food': _food_allocation('food_allocations'),
 }
 

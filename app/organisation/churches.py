@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func
 
-from app._shared.api_errors import ConflictError, NotFoundError
+from app._shared.api_errors import ConflictError, NotFoundError, ValidationError
 from app.camp.audit import record_change
 from app.camp.models import Church, Registration
 from app.extensions import db
@@ -81,6 +81,14 @@ def get_church(organisation_id: str, church_id: str) -> Church:
     if church is None:
         raise NotFoundError('Church not found')
     return church
+
+
+def require_choice(organisation_id: str, church_id: str) -> None:
+    """Refuse a church that is not on the organisation's list."""
+    if not Church.query.filter_by(
+        id=church_id, organisation_id=organisation_id, merged_into_id=None
+    ).first():
+        raise ValidationError('Choose a church from the list')
 
 
 def _clean(data: Dict[str, Any]) -> Dict[str, Optional[str]]:

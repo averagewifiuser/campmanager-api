@@ -3,31 +3,24 @@ from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime, timezone
 from decimal import Decimal
-import secrets
-import string
-from app.user.models import User
 
 from app._shared.api_errors import APIError
 
 from app.integrations.messages import send_email, send_text
-from app.organisation.churches import list_churches
 
 from .camp_setup import copy_setup, delete_unused_camp
 from .money import add_entry
 from .models import (
     Camp,
-    Church,
     Category,
     CustomField,
     RegistrationLink,
     Registration,
-    Payment,
     Inventory,
     Pledge,
     Room,
     RoomAllocation,
     db,
-    price_for,
 )
 
 
@@ -133,18 +126,10 @@ class CampService:
             if not camp:
                 return None
 
-            # Validate dates if provided
-            if "start_date" in update_data and "end_date" in update_data:
-                start_date = update_data["start_date"]
-                end_date = update_data["end_date"]
-
-                if isinstance(start_date, str):
-                    start_date = datetime.fromisoformat(start_date).date()
-                if isinstance(end_date, str):
-                    end_date = datetime.fromisoformat(end_date).date()
-
-                if end_date <= start_date:
-                    raise ValueError("End date must be after start date")
+            start_date = update_data.get("start_date") or camp.start_date
+            end_date = update_data.get("end_date") or camp.end_date
+            if end_date <= start_date:
+                raise ValueError("End date must be after start date")
 
             # Update fields
             updatable_fields = [
@@ -157,6 +142,8 @@ class CampService:
                 "description",
                 "registration_deadline",
                 "is_active",
+                "allow_unpaid_checkin",
+                "plates_per_camper",
             ]
             for field in updatable_fields:
                 if field in update_data:
@@ -216,45 +203,6 @@ class CampService:
             return False
         delete_unused_camp(camp)
         return True
-
-    def get_camp_stats(self, camp_id: str) -> Optional[Dict[str, Any]]:
-        """Get camp statistics"""
-        try:
-            camp = self.get_camp_by_id(camp_id)
-            if not camp:
-                return None
-
-            # Count registrations
-            total_registrations = len(camp.registrations)
-            paid_registrations = sum(1 for reg in camp.registrations if reg.has_paid)
-            unpaid_registrations = total_registrations - paid_registrations
-            checked_in_count = sum(
-                1 for reg in camp.registrations if reg.has_checked_in
-            )
-
-            # Calculate capacity percentage
-            capacity_percentage = (
-                (total_registrations / camp.capacity * 100) if camp.capacity > 0 else 0
-            )
-
-            payments = Payment.query.filter_by(camp_id=camp_id, is_void=False).all()
-            total_revenue = sum(float(payment.amount) for payment in payments)
-
-            return {
-                "camp_id": str(camp.id),
-                "total_registrations": total_registrations,
-                "paid_registrations": paid_registrations,
-                "unpaid_registrations": unpaid_registrations,
-                "checked_in_count": checked_in_count,
-                "total_capacity": camp.capacity,
-                "capacity_percentage": round(capacity_percentage, 2),
-                "total_revenue": total_revenue,
-            }
-
-        except Exception as e:
-            current_app.logger.error(f"Error in get_camp_stats: {str(e)}")
-            return None
-
 
 class CategoryService:
     """Service class for category-related business logic"""
@@ -662,16 +610,6 @@ class RegistrationLinkService:
             )
             return None
 
-    def get_registration_link_by_token(self, token: str) -> Optional[RegistrationLink]:
-        """Get registration link by token"""
-        try:
-            return RegistrationLink.query.filter_by(link_token=token).first()
-        except SQLAlchemyError as e:
-            current_app.logger.error(
-                f"Database error in get_registration_link_by_token: {str(e)}"
-            )
-            return None
-
     def get_camp_registration_links(self, camp_id: str) -> List[RegistrationLink]:
         """Get all registration links for a camp"""
         try:
@@ -721,6 +659,9 @@ class RegistrationLinkService:
                 usage_limit=link_data.get("usage_limit"),
                 is_active=link_data.get("is_active", True),
                 form_description=link_data.get("form_description"),
+                requires_approval=link_data.get("requires_approval", False),
+                fee=link_data.get("fee"),
+                question_ids=link_data.get("question_ids"),
             )
 
             db.session.add(new_link)
@@ -785,6 +726,9 @@ class RegistrationLinkService:
                 "usage_limit",
                 "is_active",
                 "form_description",
+                "requires_approval",
+                "fee",
+                "question_ids",
             ]
             for field in updatable_fields:
                 if field in update_data:
@@ -870,485 +814,6 @@ class RegistrationLinkService:
                 f"Unexpected error in toggle_registration_link: {str(e)}"
             )
             raise Exception("Failed to toggle registration link")
-
-
-class RegistrationService:
-    """Service class for registration-related business logic"""
-
-    def get_registration_by_id(self, registration_id: str, for_api=False) -> Optional[Registration]:
-        """Get registration by ID"""
-        try:
-            registration_data = Registration.query.filter_by(id=registration_id).first()
-            return registration_data
-        except SQLAlchemyError as e:
-            current_app.logger.error(
-                f"Database error in get_registration_by_id: {str(e)}"
-            )
-            return None
-
-    def get_camp_registrations(self, camp_id: str, **kwargs) -> List[Registration]:
-        """Get all registrations for a camp"""
-        try:
-            registrations = Registration.query.filter_by(camp_id=camp_id)
-            if kwargs.get("checked_in") is not None:
-                registrations = registrations.filter_by(has_checked_in=kwargs["checked_in"])
-            if kwargs.get("church_id"):
-                registrations = registrations.filter_by(church_id=kwargs["church_id"])
-            if kwargs.get("category_id"):
-                registrations = registrations.filter_by(
-                    category_id=kwargs["category_id"]
-                )
-            return registrations.order_by(Registration.registration_date.desc()).all()
-
-        except SQLAlchemyError as e:
-            current_app.logger.error(
-                f"Database error in get_camp_registrations: {str(e)}"
-            )
-            return []
-
-    def get_registration_form(
-        self, camp_id: str, link_token: str = None
-    ) -> Optional[Dict[str, Any]]:
-        """Get registration form structure"""
-        try:
-            current_app.logger.info(f"Fetching registration form for camp_id: {camp_id}, link_token: {link_token}")
-            
-            # Get camp
-            camp = Camp.query.filter_by(id=camp_id, is_active=True).first()
-            if not camp:
-                current_app.logger.warning(f"Camp not found or inactive: {camp_id}")
-                return None
-
-            # TODO: fix this
-            # Check if registration is still open
-            # if datetime.now(timezone.utc) > camp.registration_deadline.replace(tzinfo=timezone.utc):
-            #     return None
-
-            # Get churches
-            churches = (
-                list_churches(camp.organisation_id)
-            )
-
-            # Get custom fields
-            custom_fields = (
-                CustomField.query.filter_by(camp_id=camp_id)
-                .order_by(CustomField.order, CustomField.field_name)
-                .all()
-            )
-
-            # Get categories based on link type
-            registration_link = None
-            if link_token:
-                registration_link = RegistrationLink.query.filter_by(
-                    link_token=link_token
-                ).first()
-                if not registration_link or not registration_link.is_valid():
-                    current_app.logger.warning(f"Invalid or expired registration link: {link_token}")
-                    return None
-
-                # Get only allowed categories
-                categories = (
-                    Category.query.filter(
-                        Category.camp_id == camp_id,
-                        Category.id.in_(registration_link.allowed_categories),
-                    )
-                    .order_by(Category.name)
-                    .all()
-                )
-                link_type = "category_specific"
-            else:
-                # Get all categories
-                categories = (
-                    Category.query.filter_by(camp_id=camp_id)
-                    .order_by(Category.name)
-                    .all()
-                )
-                link_type = "general"
-
-            form_data = {
-                "camp": camp.to_dict(),
-                "churches": [church.to_dict() for church in churches],
-                "categories": [category.to_dict() for category in categories],
-                "custom_fields": [field.to_dict() for field in custom_fields],
-                "link_type": link_type,
-                "registration_link": (
-                    registration_link.to_dict() if registration_link else None
-                ),
-            }
-            
-            current_app.logger.info(f"Successfully fetched registration form for camp_id: {camp_id}")
-            return form_data
-
-        except Exception as e:
-            current_app.logger.error(f"Error in get_registration_form: {str(e)}")
-            return None
-
-    def create_registration(
-        self, registration_data: Dict[str, Any], link_token: str = None
-    ) -> Optional[Registration]:
-        """Create a new registration"""
-        try:
-            # Validate required fields
-            required_fields = [
-                "surname",
-                "last_name",
-                "age",
-                "phone_number",
-                "emergency_contact_name",
-                "emergency_contact_phone",
-                "church_id",
-                "category_id",
-                "camp_id",
-            ]
-            for field in required_fields:
-                if field not in registration_data or registration_data[field] is None:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Get camp and validate
-            camp = Camp.query.filter_by(
-                id=registration_data["camp_id"], is_active=True
-            ).first()
-            if not camp:
-                raise ValueError("Camp not found or not active")
-
-            # Check registration deadline
-            if datetime.now(timezone.utc) > camp.registration_deadline.replace(
-                tzinfo=timezone.utc
-            ):
-                raise ValueError("Registration deadline has passed")
-
-            # Check capacity
-            current_registrations = Registration.query.filter_by(
-                camp_id=camp.id
-            ).count()
-            if current_registrations >= camp.capacity:
-                raise ValueError("Camp is at full capacity")
-
-            # Validate church exists
-            church = Church.query.filter_by(
-                id=registration_data["church_id"], organisation_id=camp.organisation_id
-            ).first()
-            if not church:
-                raise ValueError("Invalid church selection")
-
-            # Validate category exists and is allowed
-            category = Category.query.filter_by(
-                id=registration_data["category_id"], camp_id=camp.id
-            ).first()
-            if not category:
-                raise ValueError("Invalid category selection")
-
-            # Check for duplicate registration (email, phone, camp_id combination)
-            email = registration_data.get("email", "").strip() if registration_data.get("email") else None
-            phone_number = registration_data["phone_number"].strip()
-            
-            if email:  # Only check for duplicates if email is provided
-                existing_registration = Registration.query.filter_by(
-                    email=email,
-                    phone_number=phone_number,
-                    camp_id=camp.id
-                ).first()
-                
-                if existing_registration:
-                    raise ValueError(
-                        "Someone is already registered with this email and phone number for this camp"
-                    )
-
-            # If using registration link, validate category is allowed
-            registration_link = None
-            if link_token:
-                registration_link = RegistrationLink.query.filter_by(
-                    link_token=link_token
-                ).first()
-                if not registration_link or not registration_link.is_valid():
-                    raise ValueError("Invalid or expired registration link")
-
-                if str(category.id) not in registration_link.allowed_categories:
-                    raise ValueError(
-                        "Selected category is not allowed for this registration link"
-                    )
-
-            total_amount = price_for(camp, category)
-            camper_code = self._new_camper_code()
-
-            # Create registration
-            new_registration = Registration(
-                surname=registration_data["surname"].strip(),
-                middle_name=registration_data.get("middle_name", "").strip(),
-                last_name=registration_data["last_name"].strip(),
-                age=int(registration_data["age"]),
-                email=(
-                    registration_data.get("email", "").strip()
-                    if registration_data.get("email")
-                    else None
-                ),
-                phone_number=registration_data["phone_number"].strip(),
-                emergency_contact_name=registration_data[
-                    "emergency_contact_name"
-                ].strip(),
-                emergency_contact_phone=registration_data[
-                    "emergency_contact_phone"
-                ].strip(),
-                church_id=registration_data["church_id"],
-                category_id=registration_data["category_id"],
-                camp_id=registration_data["camp_id"],
-                custom_field_responses=registration_data.get(
-                    "custom_field_responses", {}
-                ),
-                total_amount=total_amount,
-                registration_link_id=(
-                    registration_link.id if registration_link else None
-                ),
-                camper_code=camper_code,
-                sex=registration_data["sex"],
-            )
-
-            db.session.add(new_registration)
-
-            # Update registration link usage count if applicable
-            if registration_link:
-                registration_link.usage_count += 1
-
-            db.session.commit()
-
-            current_app.logger.info(
-                f"New registration created: {new_registration.surname} {new_registration.last_name} for camp {camp.name}"
-            )
-            return new_registration
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_registration: {str(e)}")
-            raise Exception("Failed to create registration due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in create_registration: {str(e)}"
-            )
-
-    def _new_camper_code(self) -> str:
-        """Three letters and three digits, not used by any camper in any camp."""
-        while True:
-            letters = "".join(secrets.choice(string.ascii_uppercase) for _ in range(3))
-            digits = "".join(secrets.choice(string.digits) for _ in range(3))
-            code = f"{letters}{digits}"
-            if not Registration.query.filter_by(camper_code=code).first():
-                return code
-
-    def update_registration(
-        self, registration_id: str, update_data: Dict[str, Any]
-    ) -> Optional[Registration]:
-        """Update registration information"""
-        try:
-            registration = self.get_registration_by_id(registration_id)
-            if not registration:
-                return None
-
-            # Validate church if being updated
-            if "church_id" in update_data:
-                church = Church.query.filter_by(
-                    id=update_data["church_id"], organisation_id=registration.camp.organisation_id
-                ).first()
-                if not church:
-                    raise ValueError("Invalid church selection")
-
-            # Validate category if being updated
-            if "category_id" in update_data:
-                category = Category.query.filter_by(
-                    id=update_data["category_id"], camp_id=registration.camp_id
-                ).first()
-                if not category:
-                    raise ValueError("Invalid category selection")
-
-                # Recalculate total amount if category changed
-                if str(category.id) != str(registration.category_id):
-                    registration.total_amount = price_for(registration.camp, category)
-
-            # Validate age if being updated
-            if "age" in update_data and update_data["age"] is not None:
-                if int(update_data["age"]) < 1 or int(update_data["age"]) > 150:
-                    raise ValueError("Age must be between 1 and 150")
-
-            # Update fields
-            updatable_fields = [
-                "surname",
-                "middle_name",
-                "last_name",
-                "age",
-                "sex",
-                "email",
-                "phone_number",
-                "emergency_contact_name",
-                "emergency_contact_phone",
-                "church_id",
-                "category_id",
-                "custom_field_responses",
-            ]
-
-            for field in updatable_fields:
-                if field in update_data:
-                    if (
-                        field
-                        in [
-                            "surname",
-                            "middle_name",
-                            "last_name",
-                            "emergency_contact_name",
-                        ]
-                        and update_data[field] is not None
-                    ):
-                        setattr(registration, field, update_data[field].strip())
-                    elif field == "age" and update_data[field] is not None:
-                        setattr(registration, field, int(update_data[field]))
-                    elif field == "email" and update_data[field] is not None:
-                        email = (
-                            update_data[field].strip() if update_data[field] else None
-                        )
-                        setattr(registration, field, email)
-                    else:
-                        setattr(registration, field, update_data[field])
-
-            db.session.commit()
-
-            current_app.logger.info(
-                f"Registration updated: {registration.surname} {registration.last_name}"
-            )
-            return registration
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in update_registration: {str(e)}")
-            raise Exception("Failed to update registration due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in update_registration: {str(e)}"
-            )
-            raise Exception("Failed to update registration")
-
-    def cancel_registration(self, registration_id: str) -> bool:
-        """Cancel/delete a registration"""
-        try:
-            registration = self.get_registration_by_id(registration_id)
-            if not registration:
-                return False
-
-            # Update registration link usage count if applicable
-            if registration.registration_link_id:
-                link = registration.registration_link
-                if link and link.usage_count > 0:
-                    link.usage_count -= 1
-
-            db.session.delete(registration)
-            db.session.commit()
-
-            current_app.logger.info(
-                f"Registration cancelled: {registration.surname} {registration.last_name}"
-            )
-            return True
-
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in cancel_registration: {str(e)}")
-            raise Exception("Failed to cancel registration due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in cancel_registration: {str(e)}"
-            )
-            raise Exception("Failed to cancel registration")
-
-    def update_payment_status(
-        self, registration_id: str, payment_data: Dict[str, Any]
-    ) -> Optional[Registration]:
-        """Update registration payment status"""
-        try:
-            registration = self.get_registration_by_id(registration_id)
-            if not registration:
-                return None
-
-            has_paid = payment_data.get("has_paid", False)
-            registration.has_paid = has_paid
-
-            # Log payment details for audit trail
-            if has_paid:
-                payment_method = payment_data.get("payment_method", "manual")
-                transaction_id = payment_data.get("transaction_id", "")
-                current_app.logger.info(
-                    f"Payment marked as paid for registration {registration_id}: "
-                    f"method={payment_method}, transaction={transaction_id}"
-                )
-            else:
-                current_app.logger.info(
-                    f"Payment marked as unpaid for registration {registration_id}"
-                )
-
-            db.session.commit()
-
-            return registration
-
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Database error in update_payment_status: {str(e)}"
-            )
-            raise Exception("Failed to update payment status due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in update_payment_status: {str(e)}"
-            )
-            raise Exception("Failed to update payment status")
-
-    def update_checkin_status(
-        self, registration_id: str, checkin_data: Dict[str, Any]
-    ) -> Optional[Registration]:
-        """Update registration check-in status"""
-        try:
-            registration = self.get_registration_by_id(registration_id)
-            if not registration:
-                return None
-
-            has_checked_in = checkin_data.get("has_checked_in", False)
-            registration.has_checked_in = has_checked_in
-
-            status = "checked in" if has_checked_in else "checked out"
-            current_app.logger.info(
-                f"Registration {status}: {registration.surname} {registration.last_name}"
-            )
-
-            db.session.commit()
-
-            return registration
-
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Database error in update_checkin_status: {str(e)}"
-            )
-            raise Exception("Failed to update check-in status due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(
-                f"Unexpected error in update_checkin_status: {str(e)}"
-            )
-            raise Exception("Failed to update check-in status")
-
-    def get_registration_by_camper_code(
-        self, camper_code: str
-    ) -> Optional[Registration]:
-        """Get registration by camper code"""
-        try:
-            return Registration.query.filter_by(camper_code=camper_code).first()
-        except SQLAlchemyError as e:
-            current_app.logger.error(
-                f"Database error in get_registration_by_camper_code: {str(e)}"
-            )
-            return None
 
 
 class InventoryService:
@@ -2457,25 +1922,6 @@ class RoomService:
             current_app.logger.error(f"Unexpected error in delete_room: {str(e)}")
             raise Exception("Failed to delete room")
 
-    def get_available_rooms(self, camp_id: str, gender: str = None) -> List[Room]:
-        """Get available rooms for a camp, optionally filtered by gender"""
-        try:
-            query = Room.query.filter_by(camp_id=camp_id, is_damaged=False)
-            
-            if gender:
-                query = query.filter_by(room_gender=gender)
-            
-            rooms = query.order_by(Room.hostel_name, Room.block, Room.room_number).all()
-            
-            # Filter out full rooms
-            available_rooms = [room for room in rooms if not room.is_full()]
-            
-            return available_rooms
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_available_rooms: {str(e)}")
-            return []
-
-
 class RoomAllocationService:
     """Service class for room allocation-related business logic"""
 
@@ -2540,14 +1986,16 @@ class RoomAllocationService:
 
             registrations = []
             for reg_id in registration_ids:
-                registration = Registration.query.filter_by(id=reg_id, camp_id=allocation_data["camp_id"]).first()
+                registration = Registration.query.filter_by(
+                    id=reg_id, camp_id=allocation_data["camp_id"], status=Registration.REGISTERED
+                ).first()
                 if not registration:
-                    raise ValueError(f"Registration {reg_id} not found or does not belong to this camp")
+                    raise ValueError("One of those campers is not registered in this camp")
                 
                 # Check if registration already has an active allocation
                 existing_allocation = self.get_registration_allocation(reg_id, allocation_data["camp_id"])
                 if existing_allocation:
-                    raise ValueError(f"Registration {reg_id} ({registration.surname} {registration.last_name}) already has an active room allocation")
+                    raise ValueError(f"{registration.surname} {registration.last_name} already has a room")
                 
                 registrations.append(registration)
 
@@ -2868,29 +2316,6 @@ class FoodService:
             current_app.logger.error(f"Unexpected error in delete_food: {str(e)}")
             raise Exception("Failed to delete food")
 
-    def get_food_with_allocation_stats(self, camp_id: str) -> List[Dict[str, Any]]:
-        """Get foods with allocation statistics"""
-        try:
-            from .models import Food, FoodAllocation
-            
-            foods = self.get_camp_foods(camp_id)
-            food_stats = []
-            
-            for food in foods:
-                allocated_count = FoodAllocation.query.filter_by(food_id=food.id).count()
-                available_quantity = food.quantity - allocated_count
-                
-                food_dict = food.to_dict()
-                food_dict['allocated_quantity'] = allocated_count
-                food_dict['available_quantity'] = available_quantity
-                food_stats.append(food_dict)
-            
-            return food_stats
-        except Exception as e:
-            current_app.logger.error(f"Error in get_food_with_allocation_stats: {str(e)}")
-            return []
-
-
 class FoodAllocationService:
     """Service class for food allocation-related business logic with race condition protection"""
 
@@ -2918,229 +2343,6 @@ class FoodAllocationService:
             current_app.logger.error(f"Database error in get_camp_allocations: {str(e)}")
             return []
 
-    def get_registration_allocations(self, registration_id: str, camp_id: str) -> List['FoodAllocation']:
-        """Get all food allocations for a registration"""
-        try:
-            from .models import FoodAllocation
-            return FoodAllocation.query.filter_by(
-                registration_id=registration_id,
-                camp_id=camp_id
-            ).order_by(FoodAllocation.allocation_date.desc()).all()
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_registration_allocations: {str(e)}")
-            return []
-
-    def allocate_food(self, allocation_data: Dict[str, Any], allocated_by: str) -> Optional['FoodAllocation']:
-        """Allocate food to a registration with race condition protection and daily category validation"""
-        try:
-            from .models import Food, FoodAllocation
-            
-            # Validate required fields
-            required_fields = ["food_id", "registration_id", "camp_id"]
-            for field in required_fields:
-                if field not in allocation_data or not allocation_data[field]:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Use SELECT FOR UPDATE to prevent race conditions
-            food = Food.query.filter_by(
-                id=allocation_data["food_id"],
-                camp_id=allocation_data["camp_id"]
-            ).with_for_update().first()
-            
-            if not food:
-                raise ValueError("Food not found or does not belong to this camp")
-
-            # Get registration and validate
-            registration = Registration.query.filter_by(
-                id=allocation_data["registration_id"],
-                camp_id=allocation_data["camp_id"]
-            ).first()
-            
-            if not registration:
-                raise ValueError("Registration not found or does not belong to this camp")
-
-            # Check if registration already has allocation for this food
-            existing_allocation = FoodAllocation.query.filter_by(
-                food_id=allocation_data["food_id"],
-                registration_id=allocation_data["registration_id"]
-            ).first()
-            
-            if existing_allocation:
-                raise ValueError(f"Registration already has allocation for this food item")
-
-            # Check if registration has already taken this food category today
-            today = datetime.now(timezone.utc).date()
-            existing_category_allocation = db.session.query(FoodAllocation).join(Food).filter(
-                FoodAllocation.registration_id == allocation_data["registration_id"],
-                FoodAllocation.camp_id == allocation_data["camp_id"],
-                Food.category == food.category,
-                db.func.date(FoodAllocation.allocation_date) == today
-            ).first()
-            
-            if existing_category_allocation:
-                raise ValueError(f"Registration has already received {food.category} today. You can only have {food.category} once per day.")
-
-            # Check available quantity
-            allocated_count = FoodAllocation.query.filter_by(food_id=food.id).count()
-            available_quantity = food.quantity - allocated_count
-
-            if available_quantity <= 0:
-                raise ValueError(f"No more {food.name} available for allocation")
-
-            # Create allocation
-            new_allocation = FoodAllocation(
-                food_id=allocation_data["food_id"],
-                registration_id=allocation_data["registration_id"],
-                camp_id=allocation_data["camp_id"],
-                allocated_by=allocated_by
-            )
-
-            db.session.add(new_allocation)
-            db.session.commit()
-
-            current_app.logger.info(f"Food allocated: {food.name} to {registration.surname} {registration.last_name}")
-            return new_allocation
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in allocate_food: {str(e)}")
-            raise Exception("Failed to allocate food due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in allocate_food: {str(e)}")
-            raise Exception("Failed to allocate food")
-
-    def bulk_allocate_food(self, allocation_data: Dict[str, Any], allocated_by: str) -> List['FoodAllocation']:
-        """Bulk allocate food to multiple registrations with race condition protection and daily category validation"""
-        try:
-            from .models import Food, FoodAllocation
-            
-            # Validate required fields
-            required_fields = ["food_id", "registration_ids", "camp_id"]
-            for field in required_fields:
-                if field not in allocation_data or not allocation_data[field]:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Validate registration_ids is a list
-            if not isinstance(allocation_data["registration_ids"], list) or len(allocation_data["registration_ids"]) == 0:
-                raise ValueError("At least one registration ID must be provided")
-
-            # Use SELECT FOR UPDATE to prevent race conditions
-            food = Food.query.filter_by(
-                id=allocation_data["food_id"],
-                camp_id=allocation_data["camp_id"]
-            ).with_for_update().first()
-            
-            if not food:
-                raise ValueError("Food not found or does not belong to this camp")
-
-            # Get today's date for category validation
-            today = datetime.now(timezone.utc).date()
-
-            # Get registrations and validate
-            registrations = []
-            for reg_id in allocation_data["registration_ids"]:
-                registration = Registration.query.filter_by(
-                    id=reg_id,
-                    camp_id=allocation_data["camp_id"]
-                ).first()
-                
-                if not registration:
-                    raise ValueError(f"Registration {reg_id} not found or does not belong to this camp")
-
-                # Check if registration already has allocation for this food
-                existing_allocation = FoodAllocation.query.filter_by(
-                    food_id=allocation_data["food_id"],
-                    registration_id=reg_id
-                ).first()
-                
-                if existing_allocation:
-                    raise ValueError(f"Registration {reg_id} ({registration.surname} {registration.last_name}) already has allocation for this food item")
-                
-                # Check if registration has already taken this food category today
-                existing_category_allocation = db.session.query(FoodAllocation).join(Food).filter(
-                    FoodAllocation.registration_id == reg_id,
-                    FoodAllocation.camp_id == allocation_data["camp_id"],
-                    Food.category == food.category,
-                    db.func.date(FoodAllocation.allocation_date) == today
-                ).first()
-                
-                if existing_category_allocation:
-                    raise ValueError(f"Registration {reg_id} ({registration.surname} {registration.last_name}) has already received {food.category} today. You can only have {food.category} once per day.")
-                
-                registrations.append(registration)
-
-            # Check available quantity
-            allocated_count = FoodAllocation.query.filter_by(food_id=food.id).count()
-            available_quantity = food.quantity - allocated_count
-            
-            if len(registrations) > available_quantity:
-                raise ValueError(f"Not enough {food.name} available. Available: {available_quantity}, Requested: {len(registrations)}")
-
-            # Create allocations
-            allocations = []
-            for registration in registrations:
-                allocation = FoodAllocation(
-                    food_id=allocation_data["food_id"],
-                    registration_id=registration.id,
-                    camp_id=allocation_data["camp_id"],
-                    allocated_by=allocated_by
-                )
-                
-                db.session.add(allocation)
-                allocations.append(allocation)
-
-            db.session.commit()
-
-            current_app.logger.info(f"Bulk food allocation: {food.name} allocated to {len(allocations)} registrations")
-            return allocations
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in bulk_allocate_food: {str(e)}")
-            raise Exception("Failed to bulk allocate food due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in bulk_allocate_food: {str(e)}")
-            raise Exception("Failed to bulk allocate food")
-
-    def allocate_food_by_category(self, allocation_data: Dict[str, Any], allocated_by: str) -> List['FoodAllocation']:
-        """Allocate food to all registrations in a specific category"""
-        try:
-            # Validate required fields
-            required_fields = ["food_id", "category_id", "camp_id"]
-            for field in required_fields:
-                if field not in allocation_data or not allocation_data[field]:
-                    raise ValueError(f"Missing required field: {field}")
-
-            # Get all registrations in the category
-            registrations = Registration.query.filter_by(
-                category_id=allocation_data["category_id"],
-                camp_id=allocation_data["camp_id"]
-            ).all()
-
-            if not registrations:
-                raise ValueError("No registrations found for this category")
-
-            # Use bulk allocation
-            bulk_data = {
-                "food_id": allocation_data["food_id"],
-                "registration_ids": [reg.id for reg in registrations],
-                "camp_id": allocation_data["camp_id"]
-            }
-
-            return self.bulk_allocate_food(bulk_data, allocated_by)
-
-        except ValueError:
-            raise
-        except Exception as e:
-            current_app.logger.error(f"Error in allocate_food_by_category: {str(e)}")
-            raise Exception("Failed to allocate food by category")
-
     def deallocate_food(self, allocation_id: str) -> bool:
         """Remove a food allocation"""
         try:
@@ -3162,53 +2364,3 @@ class FoodAllocationService:
             db.session.rollback()
             current_app.logger.error(f"Unexpected error in deallocate_food: {str(e)}")
             raise Exception("Failed to deallocate food")
-
-    def get_daily_allocation_summary(self, camp_id: str, date: datetime) -> Dict[str, Any]:
-        """Get daily food allocation summary"""
-        try:
-            from .models import Food, FoodAllocation
-            
-            # Get foods for the specific date
-            foods = Food.query.filter_by(camp_id=camp_id).filter(
-                db.func.date(Food.date) == date.date()
-            ).all()
-
-            summary = {
-                "date": date.date(),
-                "categories": {},
-                "total_allocated": 0,
-                "total_available": 0
-            }
-
-            for food in foods:
-                category = food.category
-                if category not in summary["categories"]:
-                    summary["categories"][category] = {
-                        "foods": [],
-                        "total_allocated": 0,
-                        "total_available": 0
-                    }
-
-                allocated_count = FoodAllocation.query.filter_by(food_id=food.id).count()
-                available_quantity = food.quantity - allocated_count
-
-                food_info = {
-                    "id": food.id,
-                    "name": food.name,
-                    "vendor": food.vendor,
-                    "total_quantity": food.quantity,
-                    "allocated_quantity": allocated_count,
-                    "available_quantity": available_quantity
-                }
-
-                summary["categories"][category]["foods"].append(food_info)
-                summary["categories"][category]["total_allocated"] += allocated_count
-                summary["categories"][category]["total_available"] += available_quantity
-                summary["total_allocated"] += allocated_count
-                summary["total_available"] += available_quantity
-
-            return summary
-
-        except Exception as e:
-            current_app.logger.error(f"Error in get_daily_allocation_summary: {str(e)}")
-            return {"error": str(e)}

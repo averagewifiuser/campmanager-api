@@ -1,8 +1,10 @@
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
-from sqlalchemy import Text, JSON, String, UniqueConstraint, func
+from sqlalchemy import Text, JSON, String, UniqueConstraint
 
 from app.extensions import db
+from app._shared.api_errors import ConflictError
 from app._shared.models import BaseModel
 from app._shared.one_time_code import HasOneTimeCode
 
@@ -27,6 +29,8 @@ class Camp(BaseModel):
     registration_deadline = db.Column(db.DateTime, nullable=False)
     is_active = db.Column(db.Boolean, default=True, nullable=False, server_default='1')
     organisation_id = db.Column(String(36), db.ForeignKey('organisations.id'), nullable=False, index=True)
+    allow_unpaid_checkin = db.Column(db.Boolean, default=True, nullable=False, server_default=db.true())
+    plates_per_camper = db.Column(db.Integer, default=1, nullable=False, server_default='1')
         
     # Relationships
     organisation = db.relationship('Organisation', back_populates='camps')
@@ -54,6 +58,8 @@ class Camp(BaseModel):
             'registration_deadline': self.registration_deadline,
             'is_active': self.is_active,
             'organisation_id': self.organisation_id,
+            'allow_unpaid_checkin': self.allow_unpaid_checkin,
+            'plates_per_camper': self.plates_per_camper,
             'categories': [category.to_dict(for_api=for_api) for category in self.categories],
             'custom_fields': [custom_field.to_dict(for_api=for_api) for custom_field in self.custom_fields]
         }
@@ -169,6 +175,9 @@ class RegistrationLink(BaseModel):
     expires_at = db.Column(db.DateTime)
     usage_limit = db.Column(db.Integer)
     usage_count = db.Column(db.Integer, default=0, nullable=False)
+    requires_approval = db.Column(db.Boolean, default=False, nullable=False, server_default=db.false())
+    fee = db.Column(db.Numeric(10, 2))  # Replaces the camp's fee for people using this link
+    question_ids = db.Column(JSON)  # Empty means every question
     created_by = db.Column(String(36), db.ForeignKey('users.id'), nullable=False)
     
     # Relationships
@@ -187,16 +196,6 @@ class RegistrationLink(BaseModel):
         suffix = ''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(12))
         return f"{prefix}_{suffix}"
     
-    def is_valid(self):
-        """Check if registration link is valid"""
-        if not self.is_active:
-            return False
-        if self.expires_at and datetime.now(timezone.utc) > self.expires_at.replace(tzinfo=timezone.utc):
-            return False
-        if self.usage_limit and self.usage_count >= self.usage_limit:
-            return False
-        return True
-
     def to_dict(self, for_api=False):
         return {
             'id': self.id,
@@ -209,13 +208,16 @@ class RegistrationLink(BaseModel):
             'expires_at': self.expires_at,
             'usage_limit': self.usage_limit,
             'usage_count': self.usage_count,
+            'requires_approval': self.requires_approval,
+            'fee': self.fee,
+            'question_ids': self.question_ids,
             'created_by': self.created_by
         }
 
 
-def price_for(camp, category) -> Decimal:
-    """What a camper in this category pays: the camp fee less the category's discount."""
-    fee = Decimal(camp.base_fee)
+def price_for(camp, category, link=None) -> Decimal:
+    """What a camper in this category pays: the camp or link fee less the category's discount."""
+    fee = Decimal(camp.base_fee if link is None or link.fee is None else link.fee)
     if category.discount_amount and category.discount_amount > 0:
         fee -= Decimal(category.discount_amount)
     elif category.discount_percentage and category.discount_percentage > 0:
@@ -223,9 +225,38 @@ def price_for(camp, category) -> Decimal:
     return max(fee, Decimal('0')).quantize(Decimal('0.01'))
 
 
+def paid_by(registration_ids) -> dict:
+    """
+    What each camper has paid, using one query for all of them.
+
+    A payment linked to several campers is split by what each of them owes, so it is never
+    counted in full against everyone it covers.
+    """
+    paid = {registration_id: 0.0 for registration_id in registration_ids}
+    links = registration_payments
+    theirs = db.session.query(links.c.payment_id).filter(links.c.registration_id.in_(list(paid)))
+    rows = db.session.query(
+        links.c.payment_id, links.c.registration_id, Payment.amount, Registration.total_amount
+    ).select_from(links).join(Payment, Payment.id == links.c.payment_id).join(
+        Registration, Registration.id == links.c.registration_id
+    ).filter(Payment.is_void.is_(False), links.c.payment_id.in_(theirs)).all()
+
+    shares = defaultdict(list)
+    for payment_id, registration_id, amount, owed in rows:
+        shares[payment_id].append((registration_id, float(amount or 0), float(owed or 0)))
+    for covered in shares.values():
+        total_owed = sum(owed for _, _, owed in covered)
+        for registration_id, amount, owed in covered:
+            if registration_id in paid:
+                paid[registration_id] += amount * (owed / total_owed if total_owed else 1 / len(covered))
+    return paid
+
+
 class Registration(HasOneTimeCode, BaseModel):
     """Registration model"""
     __tablename__ = 'registrations'
+
+    REGISTERED, PENDING, CANCELLED = 'registered', 'pending', 'cancelled'
     
     surname = db.Column(db.String(255), nullable=False)
     middle_name = db.Column(db.String(255), default='')
@@ -250,6 +281,11 @@ class Registration(HasOneTimeCode, BaseModel):
     otp_requested = db.Column(db.Boolean, default=False, nullable=False)
     # The two columns above are no longer used; codes are now stored hashed.
     previous_church_id = db.Column(String(36), db.ForeignKey('churches.id'))
+    # Only registered campers count in totals, rooms, meals and reports
+    status = db.Column(String(20), default=REGISTERED, nullable=False, server_default=REGISTERED)
+    group_id = db.Column(String(36), db.ForeignKey('registration_groups.id'))
+    checked_in_at = db.Column(db.DateTime)
+    checked_in_by = db.Column(String(36), db.ForeignKey('users.id'))
     
     # Relationships
     payments = db.relationship(
@@ -268,63 +304,15 @@ class Registration(HasOneTimeCode, BaseModel):
         if self.registration_date is None:
             self.registration_date = datetime.now(timezone.utc)
     
-    def calculate_total_amount(self):
-        """Calculate total amount based on base fee and category discount"""
-        return price_for(self.camp, self.category)
-
     def get_total_payments(self):
-        """Calculate total amount paid by this registration.
+        """What this camper has paid. See paid_by for how shared payments are split."""
+        return paid_by([self.id])[self.id]
 
-        A payment may be linked to more than one registration. Each payment is
-        shared out across the registrations it covers, in proportion to what each
-        owes, so a group payment is never counted in full against every camper it
-        touches. A payment linked to a single registration - which is what
-        create_payment() produces - counts in full.
+    def require_registered(self):
+        """Refuse to act on someone who is waiting for approval or has cancelled."""
+        if self.status != self.REGISTERED:
+            raise ConflictError(f'{self.surname} {self.last_name} is not registered: {self.status}')
 
-        Resolved in one query rather than walking the relationship, so this stays
-        as cheap as the plain sum it replaces.
-
-        ReportService applies the same rule in bulk for a whole camp. If the
-        allocation rule changes, change it in both places.
-        """
-        my_payment_ids = db.session.query(
-            registration_payments.c.payment_id
-        ).filter(
-            registration_payments.c.registration_id == self.id
-        ).scalar_subquery()
-
-        rows = db.session.query(
-            Payment.amount,
-            func.count(Registration.id),
-            func.coalesce(func.sum(Registration.total_amount), 0),
-        ).select_from(Payment).join(
-            registration_payments,
-            registration_payments.c.payment_id == Payment.id,
-        ).join(
-            Registration,
-            Registration.id == registration_payments.c.registration_id,
-        ).filter(
-            Payment.id.in_(my_payment_ids),
-            Payment.is_void.is_(False)
-        ).group_by(Payment.id).all()
-
-        owed_by_me = float(self.total_amount or 0)
-        total = 0.0
-
-        for amount, link_count, owed_by_all in rows:
-            amount = float(amount or 0)
-            owed_by_all = float(owed_by_all or 0)
-
-            if link_count <= 1:
-                total += amount
-            elif owed_by_all > 0:
-                total += amount * (owed_by_me / owed_by_all)
-            else:
-                # Nothing owed to weight by - split evenly.
-                total += amount / link_count
-
-        return total
-    
     def get_outstanding_balance(self):
         """Calculate outstanding balance for this registration"""
         return round(float(self.total_amount) - self.get_total_payments(), 2)
@@ -350,6 +338,9 @@ class Registration(HasOneTimeCode, BaseModel):
             'total_amount': self.total_amount,
             'has_paid': self.has_paid,
             'has_checked_in': self.has_checked_in,
+            'checked_in_at': self.checked_in_at,
+            'status': self.status,
+            'group_id': self.group_id,
             'camp_id': self.camp_id,
             'camper_code': self.camper_code,
             'sex': self.sex,

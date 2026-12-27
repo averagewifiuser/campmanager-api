@@ -1,8 +1,7 @@
 from flask import current_app
 from apiflask import Schema
-from marshmallow import EXCLUDE, fields, validate
-from datetime import datetime, date
-import re
+from marshmallow import fields, validate
+from datetime import date
 
 
 # Base Schemas
@@ -49,6 +48,8 @@ class CampUpdateSchema(Schema):
     description = fields.String(validate=validate.Length(max=1000))
     registration_deadline = fields.DateTime()
     is_active = fields.Boolean()
+    allow_unpaid_checkin = fields.Boolean()
+    plates_per_camper = fields.Integer(validate=validate.Range(min=1, max=10))
 
 
 class CampResponseSchema(BaseResponseSchema):
@@ -62,18 +63,9 @@ class CampResponseSchema(BaseResponseSchema):
     description = fields.String()
     registration_deadline = fields.DateTime()
     is_active = fields.Boolean()
-
-
-class CampStatsSchema(Schema):
-    """Schema for camp statistics"""
-    camp_id = fields.String()
-    total_registrations = fields.Integer()
-    paid_registrations = fields.Integer()
-    unpaid_registrations = fields.Integer()
-    checked_in_count = fields.Integer()
-    total_capacity = fields.Integer()
-    capacity_percentage = fields.Float()
-    total_revenue = fields.Decimal()
+    organisation_id = fields.String()
+    allow_unpaid_checkin = fields.Boolean()
+    plates_per_camper = fields.Integer()
 
 
 # Church Schemas
@@ -160,6 +152,9 @@ class RegistrationLinkCreateSchema(Schema):
     expires_at = fields.DateTime(allow_none=True)
     usage_limit = fields.Integer(validate=validate.Range(min=1), allow_none=True)
     form_description = fields.String(allow_none=True)
+    requires_approval = fields.Boolean()
+    fee = fields.Decimal(validate=validate.Range(min=0), allow_none=True)
+    question_ids = fields.List(fields.String(), allow_none=True)
     
     
     # @validates('expires_at')
@@ -176,6 +171,9 @@ class RegistrationLinkUpdateSchema(Schema):
     usage_limit = fields.Integer(validate=validate.Range(min=1), allow_none=True)
     is_active = fields.Boolean()
     form_description = fields.String(allow_none=True)
+    requires_approval = fields.Boolean()
+    fee = fields.Decimal(validate=validate.Range(min=0), allow_none=True)
+    question_ids = fields.List(fields.String(), allow_none=True)
 
 
 class RegistrationLinkResponseSchema(BaseResponseSchema):
@@ -191,27 +189,15 @@ class RegistrationLinkResponseSchema(BaseResponseSchema):
     created_by = fields.String()
     registration_url = fields.Method('get_registration_url')
     form_description = fields.String(allow_none=True)
+    requires_approval = fields.Boolean()
+    fee = fields.Decimal(validate=validate.Range(min=0), allow_none=True)
+    question_ids = fields.List(fields.String(), allow_none=True)
     
     def get_registration_url(self, obj):
         return f"{current_app.config['FRONTEND_URL']}/register/{obj['link_token']}"
 
 
 # Registration Schemas
-class RegistrationCreateSchema(Schema):
-    """Schema for creating a registration"""
-    surname = fields.String(required=True, validate=validate.Length(min=1, max=255))
-    middle_name = fields.String(validate=validate.Length(max=255))
-    last_name = fields.String(required=True, validate=validate.Length(min=1, max=255))
-    age = fields.Integer(required=True, validate=validate.Range(min=1, max=150))
-    sex = fields.String(required=True, validate=validate.OneOf(['male', 'female', 'other']))
-    email = fields.Email(allow_none=True)
-    phone_number = fields.String(required=True)
-    emergency_contact_name = fields.String(required=True, validate=validate.Length(min=2, max=255))
-    emergency_contact_phone = fields.String(required=True)
-    church_id = fields.String(required=True)
-    category_id = fields.String(required=True)
-    custom_field_responses = fields.Dict(keys=fields.String(), values=fields.Raw())
-    
     # @validates('phone_number')
     # def validate_phone_number(self, value):
     #     # Basic phone number validation (can be enhanced)
@@ -222,25 +208,6 @@ class RegistrationCreateSchema(Schema):
     # def validate_emergency_contact_phone(self, value):
     #     if not re.match(r'^\+?[\d\s\-\(\)]{10,}$', value):
     #         raise ValidationError('Invalid emergency contact phone number format')
-
-
-class RegistrationUpdateSchema(Schema):
-    """Schema for updating a registration. Payment and arrival have their own routes."""
-    class Meta:
-        unknown = EXCLUDE
-
-    surname = fields.String(validate=validate.Length(min=1, max=255))
-    middle_name = fields.String(validate=validate.Length(max=255))
-    last_name = fields.String(validate=validate.Length(min=1, max=255))
-    age = fields.Integer(validate=validate.Range(min=1, max=150))
-    sex = fields.String(validate=validate.OneOf(['male', 'female', 'other']))
-    email = fields.Email(allow_none=True)
-    phone_number = fields.String()
-    emergency_contact_name = fields.String(validate=validate.Length(min=2, max=255))
-    emergency_contact_phone = fields.String()
-    church_id = fields.String()
-    category_id = fields.String()
-    custom_field_responses = fields.Dict(keys=fields.String(), values=fields.Raw())
 
 
 class RegistrationResponseSchema(BaseResponseSchema):
@@ -275,17 +242,6 @@ class RegistrationResponseSchema(BaseResponseSchema):
 
 
 # Registration Form Schemas (for public endpoints)
-class RegistrationFormSchema(Schema):
-    """Schema for registration form data"""
-    camp = fields.Nested(CampResponseSchema)
-    churches = fields.List(fields.Nested(ChurchResponseSchema))
-    categories = fields.List(fields.Nested(CategoryResponseSchema))
-    custom_fields = fields.List(fields.Nested(CustomFieldResponseSchema))
-    link_type = fields.String()  # 'general' or 'category_specific'
-    registration_link = fields.Nested(RegistrationLinkResponseSchema, allow_none=True)
-
-
-
 # Payment Form Schemas
 class PaymentFormSchema(Schema):
     """Schema for payment form data"""
@@ -633,16 +589,6 @@ class RegistrationLinkUpdateRequestSchema(Schema):
     data = fields.Nested(RegistrationLinkUpdateSchema, required=True)
 
 
-class RegistrationCreateRequestSchema(Schema):
-    """Wrapper for registration creation request"""
-    data = fields.Nested(RegistrationCreateSchema, required=True)
-
-
-class RegistrationUpdateRequestSchema(Schema):
-    """Wrapper for registration update request"""
-    data = fields.Nested(RegistrationUpdateSchema, required=True)
-
-
 class PaymentCreateRequestSchema(Schema):
     """Wrapper for payment creation request"""
     data = fields.Nested(PaymentFormSchema, required=True)
@@ -675,11 +621,6 @@ class CampResponseWrapperSchema(Schema):
     data = fields.Nested(CampResponseSchema, required=True)
 
 
-class CampStatsResponseWrapperSchema(Schema):
-    """Wrapper for camp stats response"""
-    data = fields.Nested(CampStatsSchema, required=True)
-
-
 class ChurchResponseWrapperSchema(Schema):
     """Wrapper for church response"""
     data = fields.Nested(ChurchResponseSchema, required=True)
@@ -698,16 +639,6 @@ class CustomFieldResponseWrapperSchema(Schema):
 class RegistrationLinkResponseWrapperSchema(Schema):
     """Wrapper for registration link response"""
     data = fields.Nested(RegistrationLinkResponseSchema, required=True)
-
-
-class RegistrationResponseWrapperSchema(Schema):
-    """Wrapper for registration response"""
-    data = fields.Nested(RegistrationResponseSchema, required=True)
-
-
-class RegistrationFormResponseWrapperSchema(Schema):
-    """Wrapper for registration form response"""
-    data = fields.Nested(RegistrationFormSchema, required=True)
 
 
 # Food Response Wrappers
@@ -747,11 +678,6 @@ class RegistrationLinkListResponseWrapperSchema(Schema):
     data = fields.List(fields.Nested(RegistrationLinkResponseSchema), required=True)
 
 
-class RegistrationListResponseWrapperSchema(Schema):
-    """Wrapper for registration list response"""
-    data = fields.List(fields.Nested(RegistrationResponseSchema), required=True)
-
-
 class PaymentListResponseWrapperSchema(Schema):
     """Wrapper for payment response"""
     data = fields.List(fields.Nested(PaymentResponseSchema), required=True)
@@ -769,21 +695,6 @@ class FoodListResponseWrapperSchema(Schema):
 class FoodAllocationListResponseWrapperSchema(Schema):
     """Wrapper for food allocation list response"""
     data = fields.List(fields.Nested(FoodAllocationResponseSchema), required=True)
-
-
-class CheckedInRequestSchema(Schema):
-    has_checked_in = fields.Boolean(required=True)
-
-
-class CheckedInRequestWrapperSchema(Schema):
-    data = fields.Nested(CheckedInRequestSchema, required=True)
-
-
-class RegistrationsQuerySchema(Schema):
-    checked_in = fields.Boolean(load_default=None, allow_none=True)
-    church_id = fields.String(required=False)
-    category_id = fields.String(required=False)
-    custom_field_responses = fields.Dict(required=False)
 
 
 class OTPRequest(Schema):
@@ -925,20 +836,3 @@ class RoomAllocationListResponseWrapperSchema(Schema):
     """Wrapper for room allocation list response"""
     data = fields.List(fields.Nested(RoomAllocationResponseSchema), required=True)
 
-
-class PaymentStatusSchema(Schema):
-    has_paid = fields.Boolean(required=True)
-    payment_method = fields.String()
-    transaction_id = fields.String()
-
-
-class PaymentStatusRequestSchema(Schema):
-    data = fields.Nested(PaymentStatusSchema, required=True)
-
-
-class QrDecodeSchema(Schema):
-    qr_data = fields.String(required=True)
-
-
-class QrDecodeRequestSchema(Schema):
-    data = fields.Nested(QrDecodeSchema, required=True)

@@ -51,6 +51,8 @@ def record_payment(camp_id: str, data: Dict[str, Any], user: User) -> List[Dict[
     """Record money received for one or more campers."""
     amount = _money(data['amount'])
     campers = _lock_campers(camp_id, data['registration_ids'])
+    if any(camper.status == Registration.CANCELLED for camper in campers):
+        raise ValidationError('One of those campers has cancelled')
     balances = {camper.id: _balance(camper) for camper in campers}
     shares, extra = share_out(amount, balances)
 

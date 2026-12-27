@@ -9,9 +9,7 @@ several campers. Such a payment is shared out across the registrations it covers
 proportion to what each owes, and camp-level revenue is taken from distinct payments
 so nothing is counted twice.
 
-This applies the same rule as `Registration.get_total_payments()`, but resolves the
-whole camp in two queries instead of one per registration. If the allocation rule
-changes, change it in both places.
+Only registered campers are counted; people waiting for approval or cancelled are not.
 """
 
 from collections import Counter, defaultdict, OrderedDict
@@ -40,6 +38,7 @@ from .models import (
     RegistrationLink,
     Room,
     RoomAllocation,
+    paid_by,
     registration_payments,
 )
 
@@ -115,7 +114,9 @@ class ReportService:
             if not camp:
                 return None
 
-            registrations = Registration.query.filter_by(camp_id=camp_id).all()
+            registrations = Registration.query.filter_by(
+                camp_id=camp_id, status=Registration.REGISTERED
+            ).all()
             payments = Payment.query.filter_by(camp_id=camp_id, is_void=False).all()
             churches = list_churches(camp.organisation_id)
             categories = Category.query.filter_by(camp_id=camp_id).all()
@@ -135,7 +136,7 @@ class ReportService:
             food_allocations = FoodAllocation.query.filter_by(camp_id=camp_id).all()
 
             payment_links = self._payment_links([p.id for p in payments])
-            allocated = self._allocate_payments(registrations, payments, payment_links)
+            allocated = paid_by([camper.id for camper in registrations])
 
             accommodation = self._accommodation(registrations, rooms, allocations)
             payments_section = self._payments(registrations, payments, allocated)
@@ -189,38 +190,6 @@ class ReportService:
             for payment_id, registration_id in rows:
                 links[payment_id].append(registration_id)
         return links
-
-    def _allocate_payments(
-        self,
-        registrations: List[Registration],
-        payments: List[Payment],
-        payment_links: Dict[str, List[str]],
-    ) -> Dict[str, float]:
-        """
-        Allocate each payment across its linked registrations in proportion to what
-        each camper owes, so a shared payment is never counted more than once.
-        """
-        owed = {r.id: float(r.total_amount or 0) for r in registrations}
-        allocated = {r.id: 0.0 for r in registrations}
-
-        for payment in payments:
-            linked = [rid for rid in payment_links.get(payment.id, []) if rid in owed]
-            if not linked:
-                continue
-
-            amount = float(payment.amount or 0)
-            total_owed = sum(owed[rid] for rid in linked)
-
-            if total_owed > 0:
-                for rid in linked:
-                    allocated[rid] += amount * (owed[rid] / total_owed)
-            else:
-                # Nothing owed to weight by - split evenly.
-                share = amount / len(linked)
-                for rid in linked:
-                    allocated[rid] += share
-
-        return allocated
 
     # ------------------------------------------------------------------
     # Sections

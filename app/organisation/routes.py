@@ -3,6 +3,7 @@
 from flask import g, make_response
 
 from app._shared.api_errors import NotFoundError
+from app._shared.schemas import in_data
 from app._shared.blueprint import Blueprint
 from app.camp.audit import organisation_history
 
@@ -17,7 +18,6 @@ from .schemas import (
     ManagerSchema,
     NewPersonSchema,
     SettingsSchema,
-    in_data,
 )
 
 LOGO_CACHE_SECONDS = 24 * 60 * 60

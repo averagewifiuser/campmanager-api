@@ -18,11 +18,10 @@ from .camper_session import (
     start_code,
 )
 from .models import Registration
-from .schemas import RegistrationFormResponseWrapperSchema
-from .services import RegistrationService
+from .people import edit_camper
+from .sign_up import Door, sign_up_form
 
 camper_bp = Blueprint('camper', __name__, url_prefix='/register')
-registration_service = RegistrationService()
 
 CODE_LIMIT = '10 per minute'
 CODE_SENT_MESSAGE = (
@@ -69,21 +68,15 @@ def get_registration(registration_id):
 @camper_bp.input(CamperUpdateRequestSchema)
 @camper_bp.doc(summary='Update my details', description='Price, payment, arrival and room cannot be changed here')
 def update_registration(registration_id, json_data):
-    try:
-        registration_service.update_registration(registration_id, json_data['data'])
-    except ValueError as error:
-        raise ValidationError(str(error)) from error
+    edit_camper(_own(registration_id), json_data['data'])
     return {'data': camper_view(_own(registration_id))}
 
 
 @camper_bp.get('/registration/<registration_id>/form')
-@camper_bp.output(RegistrationFormResponseWrapperSchema)
 @camper_bp.doc(summary='Get the questions, churches and categories for my camp')
 def get_form(registration_id):
-    form = registration_service.get_registration_form(_own(registration_id).camp_id)
-    if form is None:
-        raise NotFoundError('This camp is closed, so details can no longer be changed here')
-    return {'data': form}
+    registration = _own(registration_id)
+    return {'data': sign_up_form(Door(registration.camp, registration.registration_link))}
 
 
 @camper_bp.get('/registration/<registration_id>/qr-code')
@@ -95,7 +88,7 @@ def get_qr_code(registration_id):
 
 
 def _own(registration_id: str) -> Registration:
-    registration = registration_service.get_registration_by_id(registration_id)
+    registration = Registration.query.filter_by(id=registration_id).first()
     if registration is None:
         raise NotFoundError('Registration not found')
     return registration

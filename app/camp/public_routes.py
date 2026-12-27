@@ -1,289 +1,69 @@
-from flask import current_app
-from datetime import datetime, timezone
+"""Signing up for a camp. Nobody is signed in here."""
+
+from flask import request
+
 from app._shared.blueprint import Blueprint
+from app._shared.schemas import in_data
+from app.extensions import limiter
 
-from .models import RegistrationLink
-from app._shared.schemas import ErrorResponseWrapperSchema
-from .schemas import (
-    RegistrationCreateRequestSchema,
-    RegistrationResponseWrapperSchema,
-    RegistrationFormResponseWrapperSchema,
-)
-from .services import RegistrationService, CampService
-from ..extensions import limiter
-from ..integrations.mailer import mailer
-from ..integrations.messages import send_email, send_text
-
+from . import program, sign_up, sign_up_messages
+from .models import Registration
+from .people_schemas import SignUpSchema, WaitlistSchema
 
 # Generous, because a whole church may sign up from one shared connection
 SIGN_UP_LIMIT = '60 per minute'
 
-# Create APIBlueprint for public registration endpoints
 public_bp = Blueprint('public', __name__, url_prefix='/register')
 
-# Initialize service
-registration_service = RegistrationService()
-camp_service = CampService()
 
-
-@public_bp.get('/<link_token>')
-@public_bp.output(RegistrationFormResponseWrapperSchema)
+@public_bp.get('/<door_name>')
 @public_bp.doc(
-    summary='Get category-specific registration form',
-    description='Get registration form structure for category-specific access via registration link'
+    summary='Get the sign-up form',
+    description='For a registration link token or a camp ID. "state" says whether it is open, closed or full',
 )
-def get_registration_form_by_token(link_token):
-    """Get category-specific registration form structure"""
-    try:
-        # Get registration link and validate
-        link = RegistrationLink.query.filter_by(link_token=link_token).first()
-        if not link:
-            return {
-                'data': {
-                    'code': 'INVALID_LINK',
-                    'message': 'Invalid registration link',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if link is valid (active, not expired, under usage limit)
-        if not link.is_valid():
-            return {
-                'data': {
-                    'code': 'LINK_EXPIRED',
-                    'message': 'Registration link has expired or reached usage limit',
-                    'details': None
-                }
-            }, 410  # Gone
-        
-        # Get form data using the link token
-        form_data = registration_service.get_registration_form(str(link.camp_id), link_token)
-        if not form_data:
-            return {
-                'data': {
-                    'code': 'REGISTRATION_UNAVAILABLE',
-                    'message': 'Registration is not available for this camp',
-                    'details': None
-                }
-            }, 404
-        
-        return {
-            'data': form_data
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Get registration form by token error: {str(e)}")
-        return {
-            'data': {
-                'code': 'GET_FORM_ERROR',
-                'message': 'Failed to retrieve registration form',
-                'details': None
-            }
-        }, 500
+def get_form(door_name):
+    return {'data': sign_up.sign_up_form(sign_up.open_door(door_name), request.args.get('offer'))}
 
 
-@public_bp.post('/<link_token>')
+@public_bp.post('/<door_name>')
 @limiter.limit(SIGN_UP_LIMIT)
-@public_bp.input(RegistrationCreateRequestSchema)
-# @public_bp.output(RegistrationResponseWrapperSchema, status_code=201)
-@public_bp.doc(
-    summary='Submit category-specific registration',
-    description='Submit registration via category-specific registration link'
-)
-def submit_registration_by_token(link_token, json_data):
-    """Submit registration through category-specific link"""
-    try:
-        # Get registration link and validate
-        link = RegistrationLink.query.filter_by(link_token=link_token).first()
-        if not link:
-            return {
-                'data': {
-                    'code': 'INVALID_LINK',
-                    'message': 'Invalid registration link',
-                    'details': None
-                }
-            }, 404
-        
-        # Check if link is valid (active, not expired, under usage limit)
-        if not link.is_valid():
-            return {
-                'data': {
-                    'code': 'LINK_EXPIRED',
-                    'message': 'Registration link has expired or reached usage limit',
-                    'details': None
-                }
-            }, 410  # Gone
-        
-        registration_data = json_data['data']
-        registration_data['camp_id'] = str(link.camp_id)
-        
-        # Validate that selected category is allowed for this link
-        selected_category_id = registration_data.get('category_id')
-        if not selected_category_id or selected_category_id not in link.allowed_categories:
-            return {
-                'data': {
-                    'code': 'INVALID_CATEGORY',
-                    'message': 'Selected category is not allowed for this registration link',
-                    'details': {
-                        'allowed_categories': link.allowed_categories,
-                        'selected_category': selected_category_id
-                    }
-                }
-            }, 400
-        
-        # Create registration
-        new_registration = registration_service.create_registration(registration_data, link_token)
-        camp = camp_service.get_camp_by_id(str(link.camp_id))
-
-        message = mailer.generate_email_text('registration-successful.html', {
-            "camp_name": camp.name,
-            "participant_surname": new_registration.surname,
-            "participant_middle_name": new_registration.middle_name,
-            "participant_last_name": new_registration.last_name,
-            "camper_code": new_registration.camper_code,
-            "total_amount": new_registration.total_amount,
-            "camp_start_date": camp.start_date,
-            "camp_end_date": camp.end_date,
-            "camp_location": camp.location,
-            "support_email": "support@campmanager.com"
-        })
-        sms_message = f'''
-        Hi {new_registration.surname}! Your registration for {camp.name} is confirmed. Camper Code: {new_registration.camper_code}. Start: {camp.start_date}. For help, contact support@campmanager.com.
-        '''
-        send_email(new_registration.email, 'Registration Successful', message, is_html=True)
-        send_text(camp.organisation, new_registration.phone_number, sms_message)
-        return {
-            'data': new_registration.to_dict()
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Submit registration by token error: {str(e)}")
-        return {
-            'data': {
-                'code': 'REGISTRATION_ERROR',
-                'message': 'Failed to submit registration',
-                'details': None
-            }
-        }, 500
+@public_bp.input(in_data(SignUpSchema))
+@public_bp.doc(summary='Sign up', description='One person, or a group with one payer. All get in or none do')
+def submit(door_name, json_data):
+    campers = sign_up.sign_up(sign_up.open_door(door_name), json_data['data'])
+    sign_up_messages.welcome(campers)
+    return {'data': {
+        'campers': [_receipt(camper) for camper in campers],
+        'total_amount': float(sum(camper.total_amount for camper in campers)),
+    }}, 201
 
 
-@public_bp.get('/check/<link_token>')
-@public_bp.doc(
-    summary='Check registration link status',
-    description='Check if registration link is valid and get basic information'
-)
-def check_registration_link(link_token):
-    """Check registration link status and availability"""
-    try:
-        # Get registration link
-        link = RegistrationLink.query.filter_by(link_token=link_token).first()
-        if not link:
-            return {
-                'data': {
-                    'code': 'INVALID_LINK',
-                    'message': 'Invalid registration link',
-                    'details': None
-                }
-            }, 404
-        
-        # Get camp info
-        camp = link.camp
-        current_registrations = len(camp.registrations)
-        
-        # Check various validity conditions
-        is_valid = link.is_valid()
-        
-        # Additional checks for overall registration availability
-        if camp.registration_deadline and camp.registration_deadline.replace(tzinfo=None) < datetime.now(timezone.utc).replace(tzinfo=None):
-            is_valid = False
-        
-        if current_registrations >= camp.capacity:
-            is_valid = False
-        
-        # Safely handle datetime serialization - commented out to avoid isoformat errors
-        expires_at_str = str(link.expires_at) if link.expires_at else None
-        registration_deadline_str = str(camp.registration_deadline) if camp.registration_deadline else None
-        
-        # expires_at_str = None
-        # if link.expires_at:
-        #     if hasattr(link.expires_at, 'isoformat'):
-        #         expires_at_str = link.expires_at.isoformat()
-        #     else:
-        #         expires_at_str = str(link.expires_at)
-        
-        # registration_deadline_str = None
-        # if camp.registration_deadline:
-        #     if hasattr(camp.registration_deadline, 'isoformat'):
-        #         registration_deadline_str = camp.registration_deadline.isoformat()
-        #     else:
-        #         registration_deadline_str = str(camp.registration_deadline)
-        
-        return {
-            'data': {
-                'is_valid': is_valid,
-                'camp_name': camp.name,
-                'link_name': link.name,
-                'expires_at': expires_at_str,
-                'usage_count': link.usage_count,
-                'usage_limit': link.usage_limit,
-                'registration_deadline': registration_deadline_str,
-                'camp_capacity': camp.capacity,
-                'current_registrations': current_registrations
-            }
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Check registration link error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CHECK_LINK_ERROR',
-                'message': 'Failed to check registration link',
-                'details': None
-            }
-        }, 500
+@public_bp.post('/<door_name>/waitlist')
+@limiter.limit(SIGN_UP_LIMIT)
+@public_bp.input(in_data(WaitlistSchema))
+@public_bp.doc(summary='Join the waitlist of a full camp')
+def join_waitlist(door_name, json_data):
+    entry = sign_up.join_waitlist(sign_up.open_door(door_name), **json_data['data'])
+    return {'data': {'name': entry.name, 'phone': entry.phone}}, 201
 
 
-# Error handlers for the public blueprint
-@public_bp.errorhandler(400)
-def bad_request(error):
-    """Handle bad request errors"""
+@public_bp.get('/<door_name>/program')
+@public_bp.doc(summary='Get the camp program')
+def get_program(door_name):
+    camp = sign_up.open_door(door_name).camp
+    return {'data': {
+        'camp': {'name': camp.name, 'location': camp.location},
+        'organisation': camp.organisation.brand(),
+        'sessions': program.list_sessions(camp.id),
+    }}
+
+
+def _receipt(camper: Registration):
+    """The code is held back until someone has approved the registration."""
+    waiting = camper.status == Registration.PENDING
     return {
-        'data': {
-            'code': 'BAD_REQUEST',
-            'message': 'Bad request',
-            'details': None
-        }
-    }, 400
-
-
-@public_bp.errorhandler(422)
-def validation_error(error):
-    """Handle validation errors"""
-    return {
-        'data': {
-            'code': 'VALIDATION_ERROR',
-            'message': 'Validation failed',
-            'details': error.description if hasattr(error, 'description') else {'error': str(error)}
-        }
-    }, 422
-
-
-@public_bp.errorhandler(500)
-def internal_error(error):
-    """Handle internal server errors"""
-    current_app.logger.error(f"Internal error in public routes: {str(error)}")
-    return {
-        'data': {
-            'code': 'INTERNAL_ERROR',
-            'message': 'Internal server error',
-            'details': None
-        }
-    }, 500
+        'name': f'{camper.surname} {camper.last_name}',
+        'camper_code': None if waiting else camper.camper_code,
+        'status': camper.status,
+        'total_amount': float(camper.total_amount),
+    }
