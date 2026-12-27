@@ -3,7 +3,7 @@
 import pytest
 
 from app.camp.camper_lookup import camper_from_text
-from app.camp.models import Inventory, Room, RoomAllocation
+from app.camp.models import Camp, Inventory, Registration, Room, RoomAllocation
 from app.extensions import db
 
 
@@ -15,6 +15,22 @@ def test_staff_can_correct_a_campers_sex_but_not_slip_in_a_payment(client, world
     assert response.status_code == 200
     db.session.refresh(world.camper)
     assert (world.camper.sex, world.camper.has_paid) == ('female', False)
+
+
+def test_the_list_of_camps_counts_registered_campers_only(client, world):
+    def registered():
+        camps = client.get('/camps', headers=world.as_owner).get_json()['data']
+        return {camp['id']: camp['registered'] for camp in camps}
+
+    empty = world._add(Camp(name='Next camp', start_date=world.camp.start_date, end_date=world.camp.end_date,
+                            location='Accra', base_fee=100, capacity=10,
+                            registration_deadline=world.camp.registration_deadline,
+                            organisation_id=world.camp.organisation_id))
+    before = registered()[world.camp.id]
+    assert (before > 0, registered()[empty.id]) == (True, 0)
+    world.camper.status = Registration.CANCELLED
+    db.session.commit()
+    assert registered()[world.camp.id] == before - 1
 
 
 # --- Finding a camper -----------------------------------------------------------------

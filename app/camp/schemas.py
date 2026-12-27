@@ -66,6 +66,7 @@ class CampResponseSchema(BaseResponseSchema):
     organisation_id = fields.String()
     allow_unpaid_checkin = fields.Boolean()
     plates_per_camper = fields.Integer()
+    registered = fields.Integer(metadata={'description': 'Registered campers. Only in the list of camps'})
 
 
 # Church Schemas

@@ -77,6 +77,7 @@ from app._shared.schemas import SuccessMessageWrapperSchema
 from app.organisation.access import managed_organisations, open_camps
 from app.organisation.churches import list_churches
 from .camper_lookup import camper_from_text
+from .people import with_registered_counts
 from .qr_email import send_qr_card
 from .services import CampService, CategoryService, CustomFieldService, RegistrationLinkService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
 from .._shared.access import allow, require_camp_access
@@ -116,7 +117,7 @@ def get_camps():
         camps = camp_service.get_camps(camp['id'] for camp in open_camps(g.current_user))
         
         return {
-            'data': [camp.to_dict() for camp in camps]
+            'data': with_registered_counts(camps)
         }, 200
         
     except Exception as e:

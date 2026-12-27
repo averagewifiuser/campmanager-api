@@ -44,6 +44,16 @@ def find_campers(camp_id: str, filters: Dict[str, Any], page: Page) -> Dict[str,
     return page.of(query, camper_rows)
 
 
+def with_registered_counts(camps: Iterable[Camp]) -> List[Dict[str, Any]]:
+    """Camps with how many campers each one has, using one query for all of them."""
+    views = [camp.to_dict() for camp in camps]
+    counts = dict(db.session.query(Registration.camp_id, func.count()).filter(
+        Registration.camp_id.in_([view['id'] for view in views]),
+        Registration.status == Registration.REGISTERED,
+    ).group_by(Registration.camp_id).all())
+    return [{**view, 'registered': counts.get(view['id'], 0)} for view in views]
+
+
 def _filtered(camp_id: str, filters: Dict[str, Any]):
     query = Registration.query.filter_by(camp_id=camp_id)
     query = query.filter(Registration.status == filters.get('status', Registration.REGISTERED))
