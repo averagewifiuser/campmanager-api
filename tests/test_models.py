@@ -23,7 +23,7 @@ class TestBaseModel:
         assert hasattr(sample_user, 'id')
         assert hasattr(sample_user, 'created_at')
         assert hasattr(sample_user, 'updated_at')
-        assert isinstance(sample_user.id, uuid.UUID)
+        assert str(uuid.UUID(sample_user.id)) == sample_user.id
         assert isinstance(sample_user.created_at, datetime)
         assert isinstance(sample_user.updated_at, datetime)
     
@@ -154,8 +154,8 @@ class TestUserModel:
     def test_user_relationships(self, sample_user, sample_camp):
         """Test user relationships"""
         # User should have camps relationship
-        assert hasattr(sample_user, 'camps')
-        assert sample_camp in sample_user.camps
+        assert hasattr(sample_user, 'camp_workers')
+        assert sample_camp in [work.camp for work in sample_user.camp_workers]
         
         # User should have registration_links relationship
         assert hasattr(sample_user, 'registration_links')
@@ -175,8 +175,7 @@ class TestCampModel:
             base_fee=sample_camp_data['base_fee'],
             capacity=sample_camp_data['capacity'],
             description=sample_camp_data['description'],
-            registration_deadline=sample_camp_data['registration_deadline'],
-            camp_manager_id=sample_user.id
+            registration_deadline=sample_camp_data['registration_deadline']
         )
         
         assert camp.name == sample_camp_data['name']
@@ -187,7 +186,6 @@ class TestCampModel:
         assert camp.capacity == sample_camp_data['capacity']
         assert camp.description == sample_camp_data['description']
         assert camp.registration_deadline == sample_camp_data['registration_deadline']
-        assert camp.camp_manager_id == sample_user.id
         assert camp.is_active is True  # Default value
     
     def test_camp_relationships(self, sample_camp, sample_church, sample_category):
@@ -197,7 +195,7 @@ class TestCampModel:
         assert hasattr(sample_camp, 'custom_fields')
         assert hasattr(sample_camp, 'registrations')
         assert hasattr(sample_camp, 'registration_links')
-        assert hasattr(sample_camp, 'manager')
+        assert hasattr(sample_camp, 'camp_workers')
         
         # Test actual relationships
         assert sample_church in sample_camp.churches

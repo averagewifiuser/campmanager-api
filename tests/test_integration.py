@@ -19,7 +19,7 @@ from app.camp.models import Camp, Church, Category, Registration
 class TestUserWorkflow:
     """Test complete user workflow"""
     
-    def test_user_registration_and_login_workflow(self, client, db_session):
+    def test_user_registration_and_login_workflow(self, client, db_session, world):
         """Test complete user registration and login workflow"""
         # Step 1: Register a new user
         registration_data = {
@@ -27,11 +27,12 @@ class TestUserWorkflow:
                 'email': 'workflow@example.com',
                 'password': 'workflowpass123',
                 'full_name': 'Workflow User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
-        register_response = client.post('/auth/register', json=registration_data)
+        register_response = client.post('/auth/register', json=registration_data, headers=world.as_owner)
         assert register_response.status_code == 201
         
         register_data = register_response.get_json()
@@ -153,7 +154,7 @@ class TestRegistrationWorkflow:
 class TestDatabaseTransactions:
     """Test database transaction handling"""
     
-    def test_user_creation_transaction(self, client, db_session):
+    def test_user_creation_transaction(self, client, db_session, world):
         """Test that user creation is properly transactional"""
         initial_user_count = db_session.query(User).count()
         
@@ -163,18 +164,19 @@ class TestDatabaseTransactions:
                 'email': 'invalid-email',  # Invalid email format
                 'password': 'pass',
                 'full_name': 'Test User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
-        response = client.post('/auth/register', json=invalid_data)
+        response = client.post('/auth/register', json=invalid_data, headers=world.as_owner)
         assert response.status_code in [400, 422]
         
         # Verify no user was created
         final_user_count = db_session.query(User).count()
         assert final_user_count == initial_user_count
     
-    def test_successful_user_creation_commits(self, client, db_session):
+    def test_successful_user_creation_commits(self, client, db_session, world):
         """Test that successful user creation commits to database"""
         initial_user_count = db_session.query(User).count()
         
@@ -183,11 +185,12 @@ class TestDatabaseTransactions:
                 'email': 'transaction_test@example.com',
                 'password': 'validpassword123',
                 'full_name': 'Transaction Test User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
-        response = client.post('/auth/register', json=valid_data)
+        response = client.post('/auth/register', json=valid_data, headers=world.as_owner)
         assert response.status_code == 201
         
         # Verify user was created and committed
@@ -276,9 +279,9 @@ class TestSecurityIntegration:
         }
         
         response = client.get('/auth/me', headers=bad_headers)
-        assert response.status_code == 422
+        assert response.status_code == 401
     
-    def test_password_hashing_integration(self, client, db_session):
+    def test_password_hashing_integration(self, client, db_session, world):
         """Test that passwords are properly hashed"""
         password = 'testhashingpassword123'
         user_data = {
@@ -286,11 +289,12 @@ class TestSecurityIntegration:
                 'email': 'hashing_test@example.com',
                 'password': password,
                 'full_name': 'Hashing Test User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
-        response = client.post('/auth/register', json=user_data)
+        response = client.post('/auth/register', json=user_data, headers=world.as_owner)
         assert response.status_code == 201
         
         # Verify password is hashed in database
@@ -305,12 +309,14 @@ class TestSecurityIntegration:
 class TestConcurrentRequests:
     """Test handling of concurrent requests"""
     
-    def test_concurrent_user_registrations(self, client, db_session):
+    def test_concurrent_user_registrations(self, client, db_session, world):
         """Test concurrent user registrations don't cause conflicts"""
         import threading
         import time
         
         results = []
+        headers = world.as_owner
+        camp_id = world.camp.id
         
         def register_user(email_suffix):
             user_data = {
@@ -318,11 +324,12 @@ class TestConcurrentRequests:
                     'email': f'concurrent_{email_suffix}@example.com',
                     'password': 'concurrentpass123',
                     'full_name': f'Concurrent User {email_suffix}',
-                    'role': 'camp_manager'
+                    'role': 'camp_manager',
+                'camp_id': camp_id
                 }
             }
             
-            response = client.post('/auth/register', json=user_data)
+            response = client.post('/auth/register', json=user_data, headers=headers)
             results.append((email_suffix, response.status_code))
         
         # Create multiple threads to register users concurrently
@@ -340,6 +347,7 @@ class TestConcurrentRequests:
             thread.join()
         
         # All registrations should succeed
+        assert len(results) == 5
         for email_suffix, status_code in results:
             assert status_code == 201
         
@@ -445,7 +453,7 @@ class TestErrorHandlingIntegration:
         data = response.get_json()
         assert 'data' in data
     
-    def test_missing_required_fields_handling(self, client):
+    def test_missing_required_fields_handling(self, client, world):
         """Test handling of requests with missing required fields"""
         incomplete_data = {
             'data': {
@@ -454,7 +462,7 @@ class TestErrorHandlingIntegration:
             }
         }
         
-        response = client.post('/auth/register', json=incomplete_data)
+        response = client.post('/auth/register', json=incomplete_data, headers=world.as_owner)
         assert response.status_code in [400, 422]
         
         data = response.get_json()

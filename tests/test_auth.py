@@ -17,19 +17,20 @@ from app.user.models import User
 class TestUserRegistration:
     """Test user registration functionality"""
     
-    def test_register_valid_user(self, client, db_session):
+    def test_register_valid_user(self, client, world, db_session):
         """Test successful user registration"""
         user_data = {
             'data': {
                 'email': 'newuser@example.com',
                 'password': 'securepassword123',
                 'full_name': 'New User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
         response = client.post('/auth/register', 
-                             json=user_data,
+                             json=user_data, headers=world.as_owner,
                              content_type='application/json')
         
         assert response.status_code == 201
@@ -48,19 +49,20 @@ class TestUserRegistration:
         assert user.email == user_data['data']['email']
         assert user.check_password(user_data['data']['password'])
     
-    def test_register_duplicate_email(self, client, sample_user):
+    def test_register_duplicate_email(self, client, world, sample_user):
         """Test registration with existing email"""
         user_data = {
             'data': {
                 'email': sample_user.email,  # Existing email
                 'password': 'newpassword123',
                 'full_name': 'Another User',
-                'role': 'volunteer'
+                'role': 'volunteer',
+                'camp_id': world.camp.id
             }
         }
         
         response = client.post('/auth/register', 
-                             json=user_data,
+                             json=user_data, headers=world.as_owner,
                              content_type='application/json')
         
         assert response.status_code == 409
@@ -70,7 +72,7 @@ class TestUserRegistration:
         assert data['data']['code'] == 'USER_EXISTS'
         assert 'already exists' in data['data']['message']
     
-    def test_register_invalid_data(self, client):
+    def test_register_invalid_data(self, client, world):
         """Test registration with invalid data"""
         # Missing required fields
         user_data = {
@@ -81,41 +83,43 @@ class TestUserRegistration:
         }
         
         response = client.post('/auth/register', 
-                             json=user_data,
+                             json=user_data, headers=world.as_owner,
                              content_type='application/json')
         
         assert response.status_code in [400, 422]  # Bad request or validation error
     
-    def test_register_invalid_email(self, client):
+    def test_register_invalid_email(self, client, world):
         """Test registration with invalid email format"""
         user_data = {
             'data': {
                 'email': 'not-an-email',
                 'password': 'securepassword123',
                 'full_name': 'Test User',
-                'role': 'camp_manager'
+                'role': 'camp_manager',
+                'camp_id': world.camp.id
             }
         }
         
         response = client.post('/auth/register', 
-                             json=user_data,
+                             json=user_data, headers=world.as_owner,
                              content_type='application/json')
         
         assert response.status_code in [400, 422]
     
-    def test_register_volunteer_role(self, client, db_session):
+    def test_register_volunteer_role(self, client, world, db_session):
         """Test registration with volunteer role"""
         user_data = {
             'data': {
                 'email': 'volunteer@example.com',
                 'password': 'volunteerpass123',
                 'full_name': 'Volunteer User',
-                'role': 'volunteer'
+                'role': 'volunteer',
+                'camp_id': world.camp.id
             }
         }
         
         response = client.post('/auth/register', 
-                             json=user_data,
+                             json=user_data, headers=world.as_owner,
                              content_type='application/json')
         
         assert response.status_code == 201
@@ -281,7 +285,7 @@ class TestTokenManagement:
         
         response = client.post('/auth/refresh', headers=headers)
         
-        assert response.status_code == 422  # Unprocessable Entity for invalid JWT
+        assert response.status_code == 401
     
     def test_token_refresh_no_token(self, client):
         """Test token refresh without token"""
@@ -289,8 +293,8 @@ class TestTokenManagement:
         
         assert response.status_code == 401  # Unauthorized
     
-    def test_access_token_contains_user_claims(self, client, sample_user, sample_user_data, app):
-        """Test that access token contains user claims"""
+    def test_access_token_names_the_user_and_carries_no_role(self, client, sample_user, sample_user_data, app):
+        """The role is read from the database each time, so a stale token cannot keep old access"""
         # Login to get access token
         login_data = {
             'data': {
@@ -310,9 +314,7 @@ class TestTokenManagement:
             decoded_token = decode_token(access_token)
             
             assert decoded_token['sub'] == str(sample_user.id)  # Subject is user ID
-            assert decoded_token['email'] == sample_user_data['email']
-            assert decoded_token['role'] == sample_user_data['role']
-            assert decoded_token['full_name'] == sample_user_data['full_name']
+            assert not {'email', 'role', 'full_name'} & set(decoded_token)
 
 
 @pytest.mark.auth
@@ -348,7 +350,7 @@ class TestProtectedRoutes:
         
         response = client.get('/auth/me', headers=headers)
         
-        assert response.status_code == 422
+        assert response.status_code == 401
     
     def test_get_current_user_with_expired_token(self, client, app):
         """Test accessing protected route with expired token"""
@@ -361,7 +363,7 @@ class TestProtectedRoutes:
         
         response = client.get('/auth/me', headers=headers)
         
-        assert response.status_code == 422
+        assert response.status_code == 401
 
 
 @pytest.mark.auth
@@ -488,7 +490,7 @@ class TestLogout:
         
         response = client.post('/auth/logout', headers=headers)
         
-        assert response.status_code == 422
+        assert response.status_code == 401
 
 
 @pytest.mark.auth
@@ -540,7 +542,7 @@ class TestAuthenticationEdgeCases:
         response = client.post('/auth/login', data=json.dumps(login_data))
         
         # Should still work or return appropriate error
-        assert response.status_code in [200, 400, 415]
+        assert response.status_code in [400, 415, 422]
     
     def test_empty_request_body(self, client):
         """Test request with empty body"""

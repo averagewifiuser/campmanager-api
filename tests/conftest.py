@@ -12,9 +12,10 @@ from decimal import Decimal
 import uuid
 
 from app import create_app
-from app.extensions import db
+from config import TestingConfig
+from app.extensions import db, limiter
 from app.user.models import User
-from app.camp.models import Camp, Church, Category, CustomField, RegistrationLink, Registration
+from app.camp.models import Camp, CampWorker, Church, Category, CustomField, RegistrationLink, Registration
 
 
 @pytest.fixture(scope='session')
@@ -26,7 +27,8 @@ def app():
     # Set test configuration
     test_config = {
         'TESTING': True,
-        'SQLALCHEMY_DATABASE_URI': f'sqlite:///{db_path}',
+        # Point TEST_DATABASE_URI at an empty throwaway Postgres to run against the real thing
+        'SQLALCHEMY_DATABASE_URI': os.environ.get('TEST_DATABASE_URI') or f'sqlite:///{db_path}',
         'SECRET_KEY': 'test-secret-key',
         'JWT_SECRET_KEY': 'test-jwt-secret-key',
         'WTF_CSRF_ENABLED': False,
@@ -34,8 +36,12 @@ def app():
         'JWT_REFRESH_TOKEN_EXPIRES': timedelta(hours=1)
     }
     
-    # Create app with test config
+    # Create app with test config. A file rather than memory, so threads get their own
+    # connection instead of undoing each other's work on a shared one.
+    in_memory = TestingConfig.SQLALCHEMY_DATABASE_URI
+    TestingConfig.SQLALCHEMY_DATABASE_URI = test_config['SQLALCHEMY_DATABASE_URI']
     app = create_app('testing')
+    TestingConfig.SQLALCHEMY_DATABASE_URI = in_memory
     
     # Override config with test values
     app.config.update(test_config)
@@ -47,10 +53,33 @@ def app():
         
         # Cleanup
         db.drop_all()
+        db.engine.dispose()
     
     # Close and remove temporary database
     os.close(db_fd)
-    os.unlink(db_path)
+    try:
+        os.unlink(db_path)
+    except PermissionError:
+        pass  # Windows can hold the file a moment longer; it is in the temp folder
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limits(monkeypatch):
+    """Rate limits have their own tests; elsewhere they would only get in the way"""
+    monkeypatch.setattr(limiter, 'enabled', False)
+
+
+@pytest.fixture(autouse=True)
+def outbox(monkeypatch):
+    """Catch every text and email instead of sending it. Each entry is (sender name, args)."""
+    from app.integrations.threading_utils import threaded_service
+
+    sent = []
+    monkeypatch.setattr(
+        threaded_service, 'execute_in_thread',
+        lambda send, *args, **kwargs: sent.append((send.__name__, args)),
+    )
+    return sent
 
 
 @pytest.fixture
@@ -167,10 +196,11 @@ def sample_camp(db_session, sample_user, sample_camp_data):
         base_fee=sample_camp_data['base_fee'],
         capacity=sample_camp_data['capacity'],
         description=sample_camp_data['description'],
-        registration_deadline=sample_camp_data['registration_deadline'],
-        camp_manager_id=sample_user.id
+        registration_deadline=sample_camp_data['registration_deadline']
     )
     db.session.add(camp)
+    db.session.flush()
+    db.session.add(CampWorker(user_id=sample_user.id, camp_id=camp.id, role='camp_manager'))
     db.session.commit()
     return camp
 
@@ -456,9 +486,10 @@ def create_test_camp(db_session, user, name="Test Camp"):
         capacity=100,
         description="Test camp description",
         registration_deadline=datetime.now(timezone.utc) + timedelta(days=20),
-        camp_manager_id=user.id
     )
     db.session.add(camp)
+    db.session.flush()
+    db.session.add(CampWorker(user_id=user.id, camp_id=camp.id, role=user.role))
     db.session.commit()
     return camp
 
@@ -476,3 +507,69 @@ def get_auth_token(client, email="test@example.com", password="testpassword123")
         data = response.get_json()
         return data['data']['access_token']
     return None
+
+
+# --- Two camps, for access tests ------------------------------------------------------
+
+class CampWorld:
+    """One camp with one of everything in it, and a way to sign in as its staff."""
+
+    def __init__(self, name):
+        self.name = name
+        self.camp = create_test_camp(None, self._person(f'{name}-owner', 'camp_manager'), name)
+        self.owner = User.query.filter_by(email=f'{name}-owner@example.com').first()
+        self.church = self._add(Church(name=f'{name} Church', camp_id=self.camp.id))
+        self.category = self._add(Category(name='Adult', camp_id=self.camp.id))
+        self.field = self._add(CustomField(field_name='Diet', field_type='text', camp_id=self.camp.id))
+        self.link = self._add(RegistrationLink(
+            name='Link', camp_id=self.camp.id, created_by=self.owner.id,
+            allowed_categories=[self.category.id],
+        ))
+        self.camper = self.add_camper()
+
+    def _add(self, record):
+        db.session.add(record)
+        db.session.commit()
+        return record
+
+    def _person(self, name, role, permissions=()):
+        return self._add(User(
+            email=f'{name}@example.com', full_name=name, role=role,
+            permissions=list(permissions), password_hash='unused',
+        ))
+
+    def add_camper(self, owes='100.00', sex='male', code=None, **extra):
+        values = {
+            'surname': 'Ama', 'last_name': 'Mensah', 'age': 20, 'sex': sex,
+            'phone_number': '0240000000', 'email': f'{uuid.uuid4().hex[:8]}@example.com',
+            'emergency_contact_name': 'Kofi', 'emergency_contact_phone': '0241111111',
+            'camper_code': code or uuid.uuid4().hex[:6].upper(),
+            'total_amount': Decimal(owes), 'camp_id': self.camp.id,
+            'church_id': self.church.id, 'category_id': self.category.id,
+        }
+        return self._add(Registration(**{**values, **extra}))
+
+    def staff(self, *permissions, role='volunteer'):
+        """Headers for a new member of this camp's staff."""
+        person = self._person(uuid.uuid4().hex, role, permissions)
+        self._add(CampWorker(user_id=person.id, camp_id=self.camp.id, role=role))
+        return signed_in_as(person)
+
+    @property
+    def as_owner(self):
+        return signed_in_as(self.owner)
+
+
+def signed_in_as(user):
+    from flask_jwt_extended import create_access_token
+    return {'Authorization': f'Bearer {create_access_token(identity=user.id)}'}
+
+
+@pytest.fixture
+def world(db_session):
+    return CampWorld('home')
+
+
+@pytest.fixture
+def other_world(db_session):
+    return CampWorld('away')
