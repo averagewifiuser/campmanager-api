@@ -138,7 +138,7 @@ def test_the_gate_checks_people_in_but_cannot_edit_or_cancel(client, world):
     base = f'/camps/registrations/{world.camper.id}'
     assert client.patch(f'{base}/checkin', headers=headers, json={'data': {'has_checked_in': True}}).status_code == 200
     assert client.put(base, headers=headers, json={'data': {'surname': 'X'}}).status_code == 403
-    assert client.delete(base, headers=headers).status_code == 403
+    assert client.post(f'{base}/cancel', headers=headers, json={'data': {}}).status_code == 403
 
 
 # --- Managers -------------------------------------------------------------------------

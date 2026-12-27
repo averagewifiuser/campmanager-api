@@ -46,6 +46,11 @@ def app():
     
     # Override config with test values
     app.config.update(test_config)
+
+    @app.teardown_request
+    def drop_unsaved_work(_error):
+        """Live requests each get their own session. Tests share one, so clear it the same way"""
+        db.session.rollback()
     
     with app.app_context():
         # Create all tables

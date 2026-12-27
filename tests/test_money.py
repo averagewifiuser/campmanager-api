@@ -30,8 +30,8 @@ def entry(world, **values):
 
 
 def takings(client, world):
-    return Decimal(str(client.get(f'/camps/{world.camp.id}/stats', headers=world.as_owner)
-                       .get_json()['data']['total_revenue']))
+    return Decimal(str(client.get(f'/camps/{world.camp.id}/overview', headers=world.as_owner)
+                       .get_json()['data']['money']['received']))
 
 
 # --- Sharing out ----------------------------------------------------------------------

@@ -15,7 +15,8 @@ from app.organisation.access import managed_organisations
 from app.organisation.churches import list_churches
 from app.organisation.models import Membership
 from tests.conftest import new_organisation
-from app.camp.models import Camp, Church, Category, CustomField, RegistrationLink, Registration
+from app.camp.models import Camp, Church, Category, CustomField, RegistrationLink, Registration, price_for
+from app.camp.sign_up import CLOSED, FULL, OPEN, Door, state_of
 
 
 @pytest.mark.unit
@@ -344,21 +345,21 @@ class TestRegistrationLinkModel:
         assert '_' in registration_link.link_token  # Should have prefix_suffix format
     
     def test_registration_link_is_valid_active(self, sample_registration_link):
-        """Test is_valid method for active link"""
-        assert sample_registration_link.is_valid() is True
+        """Test the state of a camp seen through an active link"""
+        assert state_of(Door(sample_registration_link.camp, sample_registration_link)) == OPEN
     
     def test_registration_link_is_valid_inactive(self, sample_registration_link):
-        """Test is_valid method for inactive link"""
+        """Test the state of a camp seen through an inactive link"""
         sample_registration_link.is_active = False
-        assert sample_registration_link.is_valid() is False
+        assert state_of(Door(sample_registration_link.camp, sample_registration_link)) == CLOSED
     
     def test_registration_link_is_valid_expired(self, expired_registration_link):
-        """Test is_valid method for expired link"""
-        assert expired_registration_link.is_valid() is False
+        """Test the state of a camp seen through an expired link"""
+        assert state_of(Door(expired_registration_link.camp, expired_registration_link)) == CLOSED
     
     def test_registration_link_is_valid_usage_limit_reached(self, full_usage_registration_link):
-        """Test is_valid method for link at usage limit"""
-        assert full_usage_registration_link.is_valid() is False
+        """Test the state of a camp seen through an link at usage limit"""
+        assert state_of(Door(full_usage_registration_link.camp, full_usage_registration_link)) == FULL
     
     def test_registration_link_relationships(self, sample_registration_link, sample_camp, sample_user):
         """Test registration link relationships"""
@@ -409,83 +410,16 @@ class TestRegistrationModel:
         assert registration.church_id == sample_church.id
         assert registration.category_id == sample_category.id
     
-    def test_calculate_total_amount_no_discount(self, sample_camp, sample_church, sample_category):
-        """Test total amount calculation with no discount"""
-        registration = Registration(
-            surname='John',
-            last_name='Doe',
-            age=25,
-            phone_number='+1234567890',
-            emergency_contact_name='Jane Doe',
-            emergency_contact_phone='+0987654321',
-            total_amount=Decimal('0.00'),  # Will be calculated
-            camp_id=sample_camp.id,
-            church_id=sample_church.id,
-            category_id=sample_category.id
-        )
-        
-        # Mock the relationships for calculation
-        registration.camp = sample_camp
-        registration.category = sample_category
-        
-        calculated_amount = registration.calculate_total_amount()
-        assert calculated_amount == float(sample_camp.base_fee)
-    
-    def test_calculate_total_amount_percentage_discount(self, sample_camp, sample_church, sample_discount_category):
-        """Test total amount calculation with percentage discount"""
-        registration = Registration(
-            surname='John',
-            last_name='Doe',
-            age=25,
-            phone_number='+1234567890',
-            emergency_contact_name='Jane Doe',
-            emergency_contact_phone='+0987654321',
-            total_amount=Decimal('0.00'),
-            camp_id=sample_camp.id,
-            church_id=sample_church.id,
-            category_id=sample_discount_category.id
-        )
-        
-        # Mock the relationships for calculation
-        registration.camp = sample_camp
-        registration.category = sample_discount_category
-        
-        calculated_amount = registration.calculate_total_amount()
-        expected_amount = float(sample_camp.base_fee) * 0.8  # 20% discount
-        assert calculated_amount == expected_amount
-    
-    def test_calculate_total_amount_fixed_discount(self, sample_camp, sample_church):
-        """Test total amount calculation with fixed amount discount"""
-        # Create category with fixed discount
-        fixed_discount_category = Category(
-            name='Early Bird',
-            discount_percentage=Decimal('0.00'),
-            discount_amount=Decimal('25.00'),
-            is_default=False,
-            camp_id=sample_camp.id
-        )
-        
-        registration = Registration(
-            surname='John',
-            last_name='Doe',
-            age=25,
-            phone_number='+1234567890',
-            emergency_contact_name='Jane Doe',
-            emergency_contact_phone='+0987654321',
-            total_amount=Decimal('0.00'),
-            camp_id=sample_camp.id,
-            church_id=sample_church.id,
-            category_id=fixed_discount_category.id
-        )
-        
-        # Mock the relationships for calculation
-        registration.camp = sample_camp
-        registration.category = fixed_discount_category
-        
-        calculated_amount = registration.calculate_total_amount()
-        expected_amount = float(sample_camp.base_fee) - 25.00  # $25 discount
-        assert calculated_amount == expected_amount
-    
+    def test_price_with_no_discount(self, sample_camp, sample_category):
+        assert price_for(sample_camp, sample_category) == sample_camp.base_fee
+
+    def test_price_with_a_percentage_discount(self, sample_camp, sample_discount_category):
+        assert price_for(sample_camp, sample_discount_category) == sample_camp.base_fee * Decimal('0.8')
+
+    def test_price_with_a_fixed_discount(self, sample_camp):
+        early_bird = Category(name='Early Bird', discount_amount=Decimal('25'), camp_id=sample_camp.id)
+        assert price_for(sample_camp, early_bird) == sample_camp.base_fee - 25
+
     def test_registration_relationships(self, sample_registration, sample_camp, sample_church, sample_category):
         """Test registration relationships"""
         assert hasattr(sample_registration, 'camp')

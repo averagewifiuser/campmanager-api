@@ -10,9 +10,7 @@ from app.camp.models import (
     Room, RoomAllocation,
 )
 from app.camp.camper_session import camper_token
-from app.extensions import db
 from app.organisation.jobs import PAGE_PERMISSIONS
-from app.user.models import User
 
 FRAMEWORK = ('static', 'openapi')
 
@@ -61,7 +59,7 @@ def fill(rule, ids):
 
 def call(client, rule, ids, headers=None):
     method = next(iter(rule.methods - {'HEAD', 'OPTIONS'}))
-    return client.open(fill(rule, ids), method=method, headers=headers, json={'data': {}})
+    return client.open(fill(rule, ids), method=method, headers=headers, json={'data': {}}, query_string={'q': 'Ama'})
 
 
 def camp_routes(app):
@@ -171,9 +169,9 @@ def test_set_up_answers_carry_no_camper_details(client, world):
 
 
 def test_takings_are_shown_only_to_people_who_handle_money(client, world):
-    path = f'/camps/{world.camp.id}/stats'
-    assert 'total_revenue' in client.get(path, headers=world.staff('payments')).get_json()['data']
-    assert 'total_revenue' not in client.get(path, headers=world.staff('rooms')).get_json()['data']
+    path = f'/camps/{world.camp.id}/overview'
+    assert client.get(path, headers=world.staff('payments')).get_json()['data']['money']['owing'] == 100
+    assert client.get(path, headers=world.staff('rooms')).get_json()['data']['money'] is None
 
 
 def test_the_email_route_only_writes_to_the_campers_own_address(client, world, outbox):

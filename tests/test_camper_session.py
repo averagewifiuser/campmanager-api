@@ -8,6 +8,7 @@ import pytest
 from app.camp import camper_session
 from app._shared.one_time_code import MAX_WRONG_TRIES
 from app.camp.camper_session import find_by_camper_code
+from app.camp.sign_up import new_camper_code
 from app.camp.models import Registration
 from app.extensions import db, limiter
 
@@ -177,7 +178,6 @@ def test_staff_pages_are_not_limited(client, world, limits_on):
 
 
 def test_new_camper_codes_are_unlike_any_other(world):
-    from app.camp.services import RegistrationService
-    code = RegistrationService()._new_camper_code()
+    code = new_camper_code()
     assert re.fullmatch(r'[A-Z]{3}\d{3}', code)
     assert Registration.query.filter_by(camper_code=code).first() is None
