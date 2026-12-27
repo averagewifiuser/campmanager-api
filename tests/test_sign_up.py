@@ -282,3 +282,34 @@ def test_someone_can_be_taken_off_the_waitlist_by_their_own_camp_only(client, wo
     assert client.delete(elsewhere, headers=other_world.as_owner).status_code == 404
     assert staff('DELETE', f'/{world.camp.id}/waitlist/{waiting.id}')[0] == 200
     assert WaitlistEntry.query.count() == 0
+
+
+# --- Closing dates of links ------------------------------------------------------------
+
+def save_link(client, world, closes, link=None):
+    """Send a closing date the way the page does: a day and time without a zone."""
+    data = {'name': 'Workers', 'allowed_categories': [world.category.id], 'expires_at': closes}
+    if link:
+        return client.put(f'/camps/registration-links/{link.id}', headers=world.as_owner, json={'data': data})
+    return client.post(f'/camps/{world.camp.id}/registration-links', headers=world.as_owner, json={'data': data})
+
+
+@pytest.mark.parametrize('zone', ['', 'Z', '+00:00'])
+def test_a_link_can_have_a_closing_date(client, world, zone):
+    assert save_link(client, world, f'2099-12-20T23:59:00{zone}').status_code == 201
+    assert save_link(client, world, f'2099-12-21T23:59:00{zone}', world.link).status_code == 200
+    db.session.refresh(world.link)
+    assert world.link.expires_at == datetime(2099, 12, 21, 23, 59)
+
+
+def test_a_new_closing_date_must_be_in_the_future(client, world):
+    assert save_link(client, world, '2001-01-01T23:59:00').status_code == 400
+    assert save_link(client, world, '2001-01-01T23:59:00', world.link).status_code == 400
+
+
+def test_a_link_that_has_closed_can_still_be_renamed(client, world):
+    world.link.expires_at = datetime(2001, 1, 1, 23, 59)
+    db.session.commit()
+    assert save_link(client, world, '2001-01-01T23:59:00', world.link).status_code == 200
+    db.session.refresh(world.link)
+    assert world.link.name == 'Workers'

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from app._shared.api_errors import APIError
+from app._shared.one_time_code import utc_now
 
 from app.integrations.messages import send_email, send_text
 
@@ -597,6 +598,17 @@ class CustomFieldService:
             raise Exception("Failed to delete custom field")
 
 
+def _closing_date(value: Optional[datetime], current: Optional[datetime] = None) -> Optional[datetime]:
+    """A link's closing date in UTC without a zone, as stored. A new one must be in the future."""
+    if value is None:
+        return None
+    if value.tzinfo:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    if value != current and value <= utc_now():
+        raise ValueError("Choose a closing date in the future")
+    return value
+
+
 class RegistrationLinkService:
     """Service class for registration link-related business logic"""
 
@@ -643,12 +655,7 @@ class RegistrationLinkService:
                 raise ValueError("At least one category must be allowed")
 
             # Validate expiration date if provided
-            expires_at = link_data.get("expires_at")
-            if expires_at:
-                if isinstance(expires_at, str):
-                    expires_at = datetime.fromisoformat(expires_at)
-                if expires_at <= datetime.now(timezone.utc):
-                    raise ValueError("Expiration date must be in the future")
+            expires_at = _closing_date(link_data.get("expires_at"))
 
             new_link = RegistrationLink(
                 name=link_data["name"].strip(),
@@ -705,12 +712,8 @@ class RegistrationLinkService:
                     raise ValueError("At least one category must be allowed")
 
             # Validate expiration date if being updated
-            if "expires_at" in update_data and update_data["expires_at"]:
-                expires_at = update_data["expires_at"]
-                if isinstance(expires_at, str):
-                    expires_at = datetime.fromisoformat(expires_at)
-                if expires_at <= datetime.now(timezone.utc):
-                    raise ValueError("Expiration date must be in the future")
+            if "expires_at" in update_data:
+                update_data["expires_at"] = _closing_date(update_data["expires_at"], link.expires_at)
 
             # Check for duplicate name if name is being updated
             if "name" in update_data:
