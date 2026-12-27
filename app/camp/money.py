@@ -8,6 +8,7 @@ received, and the payment rows say whose balance it went to.
 
 import random
 import string
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -17,7 +18,7 @@ from app.extensions import db
 from app.user.models import User
 
 from .audit import record_change
-from .models import Financial, Payment, Registration
+from .models import Financial, Payment, Registration, registration_payments
 from .payment_messages import notify_payment
 
 CENT = Decimal('0.01')
@@ -203,10 +204,25 @@ def _camper_ids(payments: Iterable[Payment]) -> set:
 
 def _payments_view(payments: List[Payment]) -> List[Dict[str, Any]]:
     names = staff_names(payment.recorded_by for payment in payments)
-    views = [payment.to_dict() for payment in payments]
-    for view in views:
-        view['recorded_by'] = names.get(view['recorded_by'], view['recorded_by'])
-    return views
+    campers = _campers_by_payment([payment.id for payment in payments])
+    return [{
+        **payment.to_dict(),
+        'recorded_by': names.get(payment.recorded_by, payment.recorded_by),
+        'registrations': campers[payment.id],
+    } for payment in payments]
+
+
+def _campers_by_payment(payment_ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """Who each payment is for, using one query for all of them."""
+    campers = defaultdict(list)
+    rows = db.session.query(
+        registration_payments.c.payment_id, Registration.id, Registration.surname, Registration.last_name
+    ).join(Registration, Registration.id == registration_payments.c.registration_id).filter(
+        registration_payments.c.payment_id.in_(payment_ids)
+    )
+    for payment_id, camper_id, surname, last_name in rows:
+        campers[payment_id].append({'id': camper_id, 'camper_name': f'{surname} {last_name}'})
+    return campers
 
 
 # --- Ledger ---------------------------------------------------------------------------

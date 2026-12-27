@@ -387,10 +387,10 @@ class Payment(BaseModel):
         if self.payment_date is None:
             self.payment_date = datetime.now(timezone.utc)
     
-    def to_dict(self, for_api=True):
-        result = {
+    def to_dict(self, for_api=False):
+        return {
             'id': self.id,
-            'amount': float(self.amount) if self.amount else 0,
+            'amount': float(self.amount or 0),
             'payment_date': self.payment_date,
             'payment_channel': self.payment_channel,
             'recorded_by': self.recorded_by,
@@ -399,21 +399,6 @@ class Payment(BaseModel):
             'is_void': self.is_void,
             'void_reason': self.void_reason,
         }
-        
-        if for_api:
-            # Include registration details for API responses
-            result['registrations'] = [
-                {
-                    'id': reg.id,
-                    'camper_name': f"{reg.surname} {reg.last_name}",
-                    'camp_id': reg.camp_id
-                } 
-                for reg in self.registrations
-            ]
-        
-        return result
-    
-
 
 
 class Financial(BaseModel):

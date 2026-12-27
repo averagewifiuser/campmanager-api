@@ -234,3 +234,19 @@ def test_the_release_check_lists_managers_lost_accounts_and_double_counting(clie
     assert '  home: 1 entries, 20.00' in lines
     assert any(line.startswith('  payments amount: 100') for line in lines)
     assert Financial.query.filter_by(is_deleted=False).count() == 2
+
+
+def test_listing_payments_uses_a_fixed_number_of_queries(client, world):
+    def count_queries():
+        seen = []
+        listen = lambda *args: seen.append(args[2])  # noqa: E731
+        db.event.listen(db.engine, 'before_cursor_execute', listen)
+        rows = client.get(f'/camps/{world.camp.id}/payments', headers=world.as_owner).get_json()['data']
+        db.event.remove(db.engine, 'before_cursor_execute', listen)
+        assert all(row['registrations'][0]['id'] == world.camper.id for row in rows)
+        return len(seen)
+    pay(client, world, 1)
+    few = count_queries()
+    for _ in range(8):
+        pay(client, world, 1)
+    assert count_queries() == few
