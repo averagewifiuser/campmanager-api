@@ -528,6 +528,7 @@ class Pledge(BaseModel):
     notes = db.Column(db.Text, nullable=True)
     
     # Relationships
+    camper = db.relationship('Registration', lazy='joined')
     fulfillments = db.relationship('PledgeFulfillment', backref='pledge', lazy=True, cascade='all, delete-orphan')
 
     def get_outstanding_balance(self):
@@ -559,6 +560,9 @@ class Pledge(BaseModel):
             'pledge_date': self.pledge_date,
             'camp_id': self.camp_id,
             'camper_id': self.camper_id,
+            'camper_name': f'{self.camper.surname} {self.camper.last_name}',
+            'camper_code': self.camper.camper_code,
+            'camper_phone_number': self.camper.phone_number,
             'status': self.status,
             'notes': self.notes,
         }
@@ -673,7 +677,9 @@ class RoomAllocation(BaseModel):
     allocator = db.relationship('User', backref='room_allocations', lazy=True)
 
     __table_args__ = (
-        UniqueConstraint("registration_id", "camp_id", "is_active", name="uq_registration_camp_allocation"),
+        # One room at a time; any number of past ones
+        db.Index("uq_one_active_room", "registration_id", unique=True,
+                 postgresql_where=db.text("is_active"), sqlite_where=db.text("is_active")),
     )
 
     def __repr__(self):

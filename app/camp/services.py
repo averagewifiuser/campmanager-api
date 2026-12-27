@@ -1940,7 +1940,11 @@ class RoomAllocationService:
             if active_only:
                 query = query.filter_by(is_active=True)
             
-            return query.order_by(RoomAllocation.allocation_date.desc()).all()
+            return query.options(
+                db.joinedload(RoomAllocation.room).selectinload(Room.room_allocations),
+                db.joinedload(RoomAllocation.registration),
+                db.joinedload(RoomAllocation.allocator),
+            ).order_by(RoomAllocation.allocation_date.desc()).all()
         except SQLAlchemyError as e:
             current_app.logger.error(f"Database error in get_camp_allocations: {str(e)}")
             return []

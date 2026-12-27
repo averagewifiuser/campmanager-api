@@ -64,8 +64,18 @@ def upgrade():
         batch_op.add_column(sa.Column('allow_unpaid_checkin', sa.Boolean(), nullable=False, server_default=sa.true()))
         batch_op.add_column(sa.Column('plates_per_camper', sa.Integer(), nullable=False, server_default='1'))
 
+    # The old rule also allowed only one past room, so giving up a second room failed
+    with op.batch_alter_table('room_allocations') as batch_op:
+        batch_op.drop_constraint('uq_registration_camp_allocation', type_='unique')
+    op.create_index('uq_one_active_room', 'room_allocations', ['registration_id'], unique=True,
+                    postgresql_where=sa.text('is_active'), sqlite_where=sa.text('is_active'))
+
 
 def downgrade():
+    op.drop_index('uq_one_active_room', 'room_allocations')
+    with op.batch_alter_table('room_allocations') as batch_op:
+        batch_op.create_unique_constraint(
+            'uq_registration_camp_allocation', ['registration_id', 'camp_id', 'is_active'])
     with op.batch_alter_table('camps') as batch_op:
         batch_op.drop_column('plates_per_camper')
         batch_op.drop_column('allow_unpaid_checkin')

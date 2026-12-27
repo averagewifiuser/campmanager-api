@@ -104,3 +104,38 @@ def test_an_error_keeps_its_message(client, world):
     room = client.post(f'/camps/{world.camp.id}/room-allocations', headers=world.as_owner,
                        json={'data': {'room_id': 'none', 'registration_ids': [world.camper.id]}})
     assert room.get_json()['data']['message'] == 'Room not found'
+
+
+def test_a_bed_can_be_given_up_more_than_once(client, world, room):
+    """The old rule allowed only one past room per camper, so the second time failed."""
+    camper = f'/camps/registrations/{world.camper.id}'
+    for _ in range(2):
+        assert assign(client, world, room, world.camper).status_code == 201
+        assert client.post(f'{camper}/cancel', headers=world.as_owner, json={'data': {}}).status_code == 200
+        assert client.post(f'{camper}/restore', headers=world.as_owner).status_code == 200
+    assert RoomAllocation.query.filter_by(is_active=False).count() == 2
+
+
+def test_room_and_pledge_lists_use_a_fixed_number_of_queries(client, world):
+    def add():
+        camper = world.add_camper()
+        room = world._add(Room(hostel_name='H', room_number=camper.camper_code, room_gender='male',
+                               room_capacity=2, camp_id=world.camp.id))
+        assert assign(client, world, room, camper).status_code == 201
+        body = {'data': {'camper_id': camper.id, 'amount': 5, 'status': 'pending'}}
+        made = client.post(f'/camps/{world.camp.id}/pledges', headers=world.as_owner, json=body)
+        assert made.status_code == 201, made.get_json()
+
+    def count_queries(page):
+        seen = []
+        listen = lambda *args: seen.append(args[2])  # noqa: E731
+        db.event.listen(db.engine, 'before_cursor_execute', listen)
+        rows = client.get(f'/camps/{world.camp.id}/{page}', headers=world.as_owner).get_json()['data']
+        db.event.remove(db.engine, 'before_cursor_execute', listen)
+        assert rows
+        return len(seen)
+    add()
+    few = {page: count_queries(page) for page in ('rooms', 'room-allocations', 'pledges')}
+    for _ in range(6):
+        add()
+    assert {page: count_queries(page) for page in few} == few

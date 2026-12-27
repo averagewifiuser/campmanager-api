@@ -1284,17 +1284,8 @@ def get_camp_pledges(camp_id):
     """Get all pledge records for camp"""
     try:
         pledges = pledge_service.get_pledges_by_camp(camp_id)
-        pledge_data = [pledge.to_dict() for pledge in pledges]
-        for pledge in pledge_data:
-            camper = Registration.query.get(pledge['camper_id'])
-            if camper:
-                pledge['camper_name'] = camper.last_name + ', ' + camper.surname
-                pledge['camper_code'] = camper.camper_code
-                pledge['camper_phone_number'] = camper.phone_number
-            
-        
         return {
-            'data': pledge_data
+            'data': [pledge.to_dict() for pledge in pledges]
         }, 200
         
     except Exception as e:
@@ -1545,13 +1536,8 @@ def change_pledge_status(pledge_id, json_data):
                 }
             }, 404
         
-        # Get camper information for response
         pledge_data = updated_pledge.to_dict()
-        camper = Registration.query.get(updated_pledge.camper_id)
-        if camper:
-            pledge_data['camper_name'] = camper.last_name + ', ' + camper.surname
-            pledge_data['camper_code'] = camper.camper_code
-        
+
         return {
             'data': pledge_data
         }, 200
