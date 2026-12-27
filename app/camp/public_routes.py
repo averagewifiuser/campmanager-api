@@ -12,7 +12,7 @@ from .schemas import (
 from .services import RegistrationService, CampService
 from ..extensions import limiter
 from ..integrations.mailer import mailer
-from ..integrations.sms import sms
+from ..integrations.messages import send_email, send_text
 
 
 # Generous, because a whole church may sign up from one shared connection
@@ -150,27 +150,8 @@ def submit_registration_by_token(link_token, json_data):
         sms_message = f'''
         Hi {new_registration.surname}! Your registration for {camp.name} is confirmed. Camper Code: {new_registration.camper_code}. Start: {camp.start_date}. For help, contact support@campmanager.com.
         '''
-        # Send notifications in threads
-        from app.integrations.threading_utils import threaded_service, send_sms_threaded, send_email_threaded
-        
-        if new_registration.email:
-            threaded_service.execute_in_thread(
-                send_email_threaded,
-                mailer,
-                [new_registration.email],
-                'Registration Successful',
-                message,
-                None,
-                True
-            )
-        
-        if new_registration.phone_number:
-            threaded_service.execute_in_thread(
-                send_sms_threaded,
-                sms,
-                new_registration.phone_number,
-                sms_message
-            )
+        send_email(new_registration.email, 'Registration Successful', message, is_html=True)
+        send_text(camp.organisation, new_registration.phone_number, sms_message)
         return {
             'data': new_registration.to_dict()
         }, 201

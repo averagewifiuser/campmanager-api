@@ -100,6 +100,9 @@ class Config:
     WTF_CSRF_ENABLED = False  # Disabled for API
     JSON_SORT_KEYS = False
     
+    # Where the web app is, for links in texts and emails
+    FRONTEND_URL = (os.environ.get('FRONTEND_URL') or 'http://localhost:5173').rstrip('/')
+
     # Counted in this process's memory: enough for one small server, no extra service to run
     RATELIMIT_STORAGE_URI = os.environ.get('RATELIMIT_STORAGE_URI') or 'memory://'
 

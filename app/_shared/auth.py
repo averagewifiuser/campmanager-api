@@ -31,6 +31,7 @@ class AuthMiddleware:
         g.current_user = None
         g.current_user_id = None
         g.current_grant = None
+        g.organisation = None
         g.camp_id = None
         
         # Log request for debugging (remove in production)

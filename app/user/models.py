@@ -1,21 +1,21 @@
 from app.extensions import db
 from app._shared.models import BaseModel
 from app.extensions import bcrypt
-
-# Every page a volunteer can be given
-PAGE_PERMISSIONS = (
-    'registrations', 'rooms', 'room_allocations', 'food', 'food_allocations',
-    'payments', 'financials', 'pledges', 'inventory', 'purchases',
-)
+from app._shared.one_time_code import HasOneTimeCode
 
 
-class User(BaseModel):
-    """User model for camp managers and volunteers"""
+class User(HasOneTimeCode, BaseModel):
+    """Someone on a team. They sign in with a code, or with a password if they set one."""
     __tablename__ = 'users'
     
-    email = db.Column(db.String(255), unique=True, nullable=False)
-    password_hash = db.Column(db.String(255), nullable=False)
+    email = db.Column(db.String(255), unique=True)
+    phone = db.Column(db.String(20), unique=True)
+    password_hash = db.Column(db.String(255))
     full_name = db.Column(db.String(255), nullable=False)
+    last_sign_in_at = db.Column(db.DateTime)
+    # Tokens issued before this moment no longer work
+    sessions_valid_from = db.Column(db.DateTime)
+    # No longer read: memberships and camp jobs decide access. Kept so an older release can still run.
     role = db.Column(db.Enum('camp_manager', 'volunteer', name='user_roles'), 
                     default='camp_manager', nullable=False)
     permissions = db.Column(db.JSON, 
@@ -31,13 +31,16 @@ class User(BaseModel):
     
     def check_password(self, password):
         """Check if provided password matches hash"""
-        return bcrypt.check_password_hash(self.password_hash, password)
+        return bool(self.password_hash) and bcrypt.check_password_hash(self.password_hash, password)
     
     def to_dict(self, for_api=False):
-        """Override to exclude password_hash"""
-        data = super().to_dict(for_api=for_api)
-        data.pop('password_hash', None)
-        return data
+        """Who they are. Never the password or code hashes."""
+        return {
+            'id': self.id,
+            'full_name': self.full_name,
+            'email': self.email,
+            'phone': self.phone,
+        }
 
     def __repr__(self):
         return f"User(id={self.id}, email={self.email}, full_name={self.full_name}, role={self.role})"

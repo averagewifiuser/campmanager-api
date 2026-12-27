@@ -1,4 +1,4 @@
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, Iterable, List
 from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import datetime, timezone
@@ -7,10 +7,15 @@ import secrets
 import string
 from app.user.models import User
 
+from app._shared.api_errors import APIError
+
+from app.integrations.messages import send_email, send_text
+from app.organisation.churches import list_churches
+
+from .camp_setup import copy_setup, delete_unused_camp
 from .money import add_entry
 from .models import (
     Camp,
-    CampWorker,
     Church,
     Category,
     CustomField,
@@ -37,19 +42,9 @@ class CampService:
             current_app.logger.error(f"Database error in get_camp_by_id: {str(e)}")
             return None
 
-    def get_user_camps(self, user_id: str) -> List[Camp]:
-        """Get all camps for a specific user"""
-        try:
-            camp_ids = CampWorker.query.filter_by(user_id=user_id).all()
-            camps = (
-                Camp.query.filter(Camp.id.in_([camp.camp_id for camp in camp_ids]))
-                .order_by(Camp.created_at.desc())
-                .all()
-            )
-            return camps
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_user_camps: {str(e)}")
-            return []
+    def get_camps(self, camp_ids: Iterable[str]) -> List[Camp]:
+        """These camps, latest first"""
+        return Camp.query.filter(Camp.id.in_(list(camp_ids))).order_by(Camp.start_date.desc()).all()
 
     def create_camp(self, camp_data: Dict[str, Any]) -> Optional[Camp]:
         """Create a new camp"""
@@ -63,7 +58,7 @@ class CampService:
                 "base_fee",
                 "capacity",
                 "registration_deadline",
-                "camp_manager_id",
+                "organisation_id",
             ]
             for field in required_fields:
                 if field not in camp_data or camp_data[field] is None:
@@ -107,25 +102,20 @@ class CampService:
                 description=camp_data.get("description", "").strip(),
                 registration_deadline=registration_deadline,
                 is_active=camp_data.get("is_active", True),
+                organisation_id=camp_data["organisation_id"],
             )
 
             db.session.add(new_camp)
             db.session.flush()
-
-            camp_worker = CampWorker(
-                user_id=camp_data["camp_manager_id"],
-                camp_id=new_camp.id,
-                role="camp_manager",
-            )
-            db.session.add(camp_worker)
+            if camp_data.get("copy_from_camp_id"):
+                copy_setup(camp_data["copy_from_camp_id"], new_camp)
             db.session.commit()
 
-            current_app.logger.info(
-                f"New camp created: {new_camp.name} by {camp_data['camp_manager_id']}"
-            )
+            current_app.logger.info(f"New camp created: {new_camp.name}")
             return new_camp
 
-        except ValueError:
+        except (APIError, ValueError):
+            db.session.rollback()
             raise
         except SQLAlchemyError as e:
             db.session.rollback()
@@ -220,27 +210,12 @@ class CampService:
             raise Exception("Failed to update camp")
 
     def delete_camp(self, camp_id: str) -> bool:
-        """Delete a camp and all related data"""
-        try:
-            camp = self.get_camp_by_id(camp_id)
-            if not camp:
-                return False
-
-            # This will cascade delete all related data (churches, categories, etc.)
-            db.session.delete(camp)
-            db.session.commit()
-
-            current_app.logger.info(f"Camp deleted: {camp.name}")
-            return True
-
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in delete_camp: {str(e)}")
-            raise Exception("Failed to delete camp due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in delete_camp: {str(e)}")
-            raise Exception("Failed to delete camp")
+        """Delete a camp nobody has used. Raises ValueError when it holds campers or money."""
+        camp = self.get_camp_by_id(camp_id)
+        if not camp:
+            return False
+        delete_unused_camp(camp)
+        return True
 
     def get_camp_stats(self, camp_id: str) -> Optional[Dict[str, Any]]:
         """Get camp statistics"""
@@ -279,202 +254,6 @@ class CampService:
         except Exception as e:
             current_app.logger.error(f"Error in get_camp_stats: {str(e)}")
             return None
-
-
-class ChurchService:
-    """Service class for church-related business logic"""
-
-    def get_church_by_id(self, church_id: str) -> Optional[Church]:
-        """Get church by ID"""
-        try:
-            return Church.query.filter_by(id=church_id).first()
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_church_by_id: {str(e)}")
-            return None
-
-    def get_camp_churches(self, camp_id: str) -> List[Church]:
-        """Get all churches for a camp"""
-        try:
-            return Church.query.filter_by(camp_id=camp_id).order_by(Church.name).all()
-        except SQLAlchemyError as e:
-            current_app.logger.error(f"Database error in get_camp_churches: {str(e)}")
-            return []
-
-    def create_church(self, church_data: Dict[str, Any]) -> Optional[Church]:
-        """Create a new church"""
-        try:
-            # Validate required fields
-            if "name" not in church_data or not church_data["name"].strip():
-                raise ValueError("Church name is required")
-
-            if "camp_id" not in church_data:
-                raise ValueError("Camp ID is required")
-
-            # Check for duplicate church name in the same camp
-            existing_church = Church.query.filter_by(
-                name=church_data["name"].strip(),
-                camp_id=church_data["camp_id"],
-                area=church_data["area"].strip() if "area" in church_data else None,
-                district=(
-                    church_data["district"].strip()
-                    if "district" in church_data
-                    else None
-                ),
-                region=(
-                    church_data["region"].strip()
-                    if "region" in church_data
-                    else None
-                )
-            ).first()
-
-            if existing_church:
-                existing_church.name = (
-                    church_data["name"].strip()
-                    if "name" in church_data
-                    else existing_church.name
-                )
-                existing_church.area = (
-                    church_data["area"].strip()
-                    if "area" in church_data
-                    else existing_church.area
-                )
-                existing_church.district = (
-                    church_data["district"].strip()
-                    if "district" in church_data
-                    else existing_church.district
-                )
-                existing_church.region = (
-                    church_data["region"].strip()
-                    if "region" in church_data
-                    else existing_church.region
-                )
-                db.session.commit()
-                return existing_church
-
-            new_church = Church(
-                name=church_data["name"].strip(),
-                camp_id=church_data["camp_id"],
-                area=church_data["area"].strip() if "area" in church_data else None,
-                district=(
-                    church_data["district"].strip()
-                    if "district" in church_data
-                    else None
-                ),
-                region=(
-                    church_data["region"].strip()
-                    if "region" in church_data
-                    else None
-                ),
-            )
-
-            db.session.add(new_church)
-            db.session.commit()
-
-
-            current_app.logger.info(
-                f"New church created: {new_church.name} for camp {church_data['camp_id']}"
-            )
-            return new_church
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_church: {str(e)}")
-            raise Exception("Failed to create church due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in create_church: {str(e)}")
-            raise Exception("Failed to create church")
-
-    def create_churches(self, church_data: List[Dict[str, Any]]) -> List[Church]:
-        """Create multiple churches"""
-        try:
-            churches = []
-            for church in church_data:
-                new_church = self.create_church(church)
-                churches.append(new_church)
-            return churches
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in create_churches: {str(e)}")
-            raise Exception("Failed to create churches due to database error")
-
-    def update_church(
-        self, church_id: str, update_data: Dict[str, Any]
-    ) -> Optional[Church]:
-        """Update church information"""
-        try:
-            church = self.get_church_by_id(church_id)
-            if not church:
-                return None
-
-            if "name" in update_data:
-                name = update_data["name"].strip()
-                if not name:
-                    raise ValueError("Church name cannot be empty")
-
-                # Check for duplicate name in the same camp
-                existing_church = (
-                    Church.query.filter_by(name=name, camp_id=church.camp_id)
-                    .filter(Church.id != church_id)
-                    .first()
-                )
-
-                if existing_church:
-                    raise ValueError(
-                        "A church with this name already exists in this camp"
-                    )
-
-                church.name = name
-                church.area = update_data.get("area", church.area)
-                church.district = update_data.get("district", church.district)
-                church.region = update_data.get("region", church.region)
-
-
-            db.session.commit()
-
-            current_app.logger.info(f"Church updated: {church.name}")
-            return church
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in update_church: {str(e)}")
-            raise Exception("Failed to update church due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in update_church: {str(e)}")
-            raise Exception("Failed to update church")
-
-    def delete_church(self, church_id: str) -> bool:
-        """Delete a church"""
-        try:
-            church = self.get_church_by_id(church_id)
-            if not church:
-                return False
-
-            # Check if church has registrations
-            if len(church.registrations) > 0:
-                raise ValueError("Cannot delete church with existing registrations")
-
-            db.session.delete(church)
-            db.session.commit()
-
-            current_app.logger.info(f"Church deleted: {church.name}")
-            return True
-
-        except ValueError:
-            raise
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            current_app.logger.error(f"Database error in delete_church: {str(e)}")
-            raise Exception("Failed to delete church due to database error")
-        except Exception as e:
-            db.session.rollback()
-            current_app.logger.error(f"Unexpected error in delete_church: {str(e)}")
-            raise Exception("Failed to delete church")
 
 
 class CategoryService:
@@ -1147,7 +926,7 @@ class RegistrationService:
 
             # Get churches
             churches = (
-                Church.query.filter_by(camp_id=camp_id).order_by(Church.name).all()
+                list_churches(camp.organisation_id)
             )
 
             # Get custom fields
@@ -1247,7 +1026,7 @@ class RegistrationService:
 
             # Validate church exists
             church = Church.query.filter_by(
-                id=registration_data["church_id"], camp_id=camp.id
+                id=registration_data["church_id"], organisation_id=camp.organisation_id
             ).first()
             if not church:
                 raise ValueError("Invalid church selection")
@@ -1370,7 +1149,7 @@ class RegistrationService:
             # Validate church if being updated
             if "church_id" in update_data:
                 church = Church.query.filter_by(
-                    id=update_data["church_id"], camp_id=registration.camp_id
+                    id=update_data["church_id"], organisation_id=registration.camp.organisation_id
                 ).first()
                 if not church:
                     raise ValueError("Invalid church selection")
@@ -2876,10 +2655,6 @@ class RoomAllocationService:
     def _send_allocation_notification(self, allocation: RoomAllocation) -> None:
         """Send room allocation notification to camper via SMS and email using threads"""
         try:
-            from app.integrations.sms import sms
-            from app.integrations.mailer import mailer
-            from app.integrations.threading_utils import threaded_service, send_sms_threaded, send_email_threaded
-
             registration = allocation.registration
             room = allocation.room
             camp_name = registration.camp.name
@@ -2921,27 +2696,8 @@ Best regards,
 The Camp Management Team
             """
 
-            # Send SMS notification in thread
-            if registration.phone_number:
-                threaded_service.execute_in_thread(
-                    send_sms_threaded,
-                    sms,
-                    registration.phone_number,
-                    sms_message
-                )
-
-            # Send email notification in thread
-            if registration.email:
-                recipients = [registration.email]
-                threaded_service.execute_in_thread(
-                    send_email_threaded,
-                    mailer,
-                    recipients,
-                    email_subject,
-                    email_message,
-                    None,
-                    False
-                )
+            send_text(registration.camp.organisation, registration.phone_number, sms_message)
+            send_email(registration.email, email_subject, email_message)
 
         except Exception as e:
             current_app.logger.error(f"Error in _send_allocation_notification: {str(e)}")

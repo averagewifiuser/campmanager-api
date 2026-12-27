@@ -11,11 +11,8 @@ from .schemas import (
     CampStatsResponseWrapperSchema,
     
     # Church schemas
-    ChurchCreateRequestSchema,
-    ChurchUpdateRequestSchema,
     ChurchResponseWrapperSchema,
     ChurchListResponseWrapperSchema,
-    ChurchCreateMultipleRequestSchema,
     
     # Category schemas
     CategoryCreateRequestSchema,
@@ -95,13 +92,15 @@ from .schemas import (
     EmailQrSchema
 )
 from app._shared.schemas import SuccessMessageWrapperSchema
+from app.organisation.access import managed_organisations, open_camps
+from app.organisation.churches import list_churches
 from ..extensions import limiter
 from .public_routes import SIGN_UP_LIMIT
 from .camper_lookup import camper_from_text
 from .qr_email import send_qr_card
-from .services import CampService, ChurchService, CategoryService, CustomFieldService, RegistrationLinkService, RegistrationService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
+from .services import CampService, CategoryService, CustomFieldService, RegistrationLinkService, RegistrationService, InventoryService, PurchaseService, PledgeService, RoomService, RoomAllocationService, FoodService, FoodAllocationService
 from .._shared.access import CAMPER_READERS, allow, require_camp_access
-from .._shared.api_errors import NotFoundError, ValidationError
+from .._shared.api_errors import APIError, ConflictError, NotFoundError, ValidationError
 from .._shared.auth import get_current_user
 
 
@@ -110,7 +109,6 @@ camp_bp = Blueprint('camp', __name__, url_prefix='/camps')
 
 # Initialize services
 camp_service = CampService()
-church_service = ChurchService()
 category_service = CategoryService()
 custom_field_service = CustomFieldService()
 registration_link_service = RegistrationLinkService()
@@ -136,8 +134,7 @@ food_allocation_service = FoodAllocationService()
 def get_camps():
     """Get camps for current user"""
     try:
-        user = get_current_user()
-        camps = camp_service.get_user_camps(str(user.id))
+        camps = camp_service.get_camps(camp['id'] for camp in open_camps(g.current_user))
         
         return {
             'data': [camp.to_dict() for camp in camps]
@@ -678,6 +675,15 @@ def delete_custom_field(field_id):
         }, 500
 
 
+def _organisation_for_new_camp(organisation_id):
+    """The organisation named, or the only one this person manages."""
+    managed = managed_organisations(g.current_user)
+    chosen = [one for one in managed if one.id == organisation_id] if organisation_id else managed
+    if len(chosen) != 1:
+        raise ValueError('Choose one of your organisations')
+    return chosen[0]
+
+
 @camp_bp.post('')
 @camp_bp.input(CampCreateRequestSchema)
 @camp_bp.output(CampResponseWrapperSchema, status_code=201)
@@ -688,26 +694,18 @@ def delete_custom_field(field_id):
 def create_camp(json_data):
     """Create a new camp"""
     try:
-        user = get_current_user()
         camp_data = json_data['data']
-        
-        # Add camp manager ID to camp data
-        camp_data['camp_manager_id'] = str(user.id)
-        
-        new_camp = camp_service.create_camp(camp_data)
+        organisation = _organisation_for_new_camp(camp_data.pop('organisation_id', None))
+        new_camp = camp_service.create_camp({**camp_data, 'organisation_id': organisation.id})
         
         return {
             'data': new_camp.to_dict()
         }, 201
         
+    except APIError:
+        raise
     except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
+        raise ValidationError(str(e)) from e
     except Exception as e:
         current_app.logger.error(f"Create camp error: {str(e)}")
         return {
@@ -826,6 +824,8 @@ def delete_camp(camp_id):
             }
         }, 200
         
+    except ValueError as e:
+        raise ConflictError(str(e)) from e
     except Exception as e:
         current_app.logger.error(f"Delete camp error: {str(e)}")
         return {
@@ -888,7 +888,7 @@ def get_camp_stats(camp_id):
 def get_churches(camp_id):
     """Get churches for camp"""
     try:
-        churches = church_service.get_camp_churches(camp_id)
+        churches = list_churches(camp_service.get_camp_by_id(camp_id).organisation_id)
         
         return {
             'data': [church.to_dict() for church in churches]
@@ -904,174 +904,6 @@ def get_churches(camp_id):
             }
         }, 500
 
-
-@camp_bp.post('/<camp_id>/churches')
-@camp_bp.input(ChurchCreateRequestSchema)
-@camp_bp.output(ChurchResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Add church to camp',
-    description='Add a new church to a camp'
-)
-def create_church(camp_id, json_data):
-    """Add church to camp"""
-    try:
-        church_data = json_data['data']
-        church_data['camp_id'] = camp_id
-        
-        new_church = church_service.create_church(church_data)
-        
-        return {
-            'data': new_church.to_dict()
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Create church error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CREATE_CHURCH_ERROR',
-                'message': 'Failed to create church',
-                'details': None
-            }
-        }, 500
-        
-
-@camp_bp.post('/<camp_id>/multiple-churches')
-@camp_bp.input(ChurchCreateMultipleRequestSchema)
-@camp_bp.output(ChurchResponseWrapperSchema, status_code=201)
-@camp_bp.doc(
-    summary='Add churches to camp',
-    description='Add multiple churches to a camp'
-)
-def create_churches(camp_id, json_data):
-    """Add churches to camp"""
-    try:
-        
-        church_data = json_data['data']
-        for church in church_data:
-            church['camp_id'] = camp_id
-        
-        new_church = church_service.create_churches(church_data)
-        
-        return {
-            'data': [church.to_dict() for church in new_church]
-        }, 201
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Create churches error: {str(e)}")
-        return {
-            'data': {
-                'code': 'CREATE_CHURCHES_ERROR',
-                'message': 'Failed to create churches',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.put('/churches/<church_id>')
-@camp_bp.input(ChurchUpdateRequestSchema)
-@camp_bp.output(ChurchResponseWrapperSchema)
-@camp_bp.doc(
-    summary='Update church',
-    description='Update church details'
-)
-def update_church(church_id, json_data):
-    """Update church"""
-    try:
-        # Verify user owns the camp that owns this church
-        church = church_service.get_church_by_id(church_id)
-        if not church:
-            return {
-                'data': {
-                    'code': 'CHURCH_NOT_FOUND',
-                    'message': 'Church not found',
-                    'details': None
-                }
-            }, 404
-        
-        update_data = json_data['data']
-        updated_church = church_service.update_church(church_id, update_data)
-        
-        return {
-            'data': updated_church.to_dict()
-        }, 200
-        
-    except ValueError as e:
-        return {
-            'data': {
-                'code': 'VALIDATION_ERROR',
-                'message': str(e),
-                'details': None
-            }
-        }, 400
-    except Exception as e:
-        current_app.logger.error(f"Update church error: {str(e)}")
-        return {
-            'data': {
-                'code': 'UPDATE_CHURCH_ERROR',
-                'message': 'Failed to update church',
-                'details': None
-            }
-        }, 500
-
-
-@camp_bp.delete('/churches/<church_id>')
-@camp_bp.output(SuccessMessageWrapperSchema)
-@camp_bp.doc(
-    summary='Remove church',
-    description='Remove church from camp'
-)
-def delete_church(church_id):
-    """Remove church"""
-    try:
-        # Verify user owns the camp that owns this church
-        church = church_service.get_church_by_id(church_id)
-        if not church:
-            return {
-                'data': {
-                    'code': 'CHURCH_NOT_FOUND',
-                    'message': 'Church not found',
-                    'details': None
-                }
-            }, 404
-        
-        church_service.delete_church(church_id)
-        
-        return {
-            'data': {
-                'message': 'Church removed successfully'
-            }
-        }, 200
-        
-    except Exception as e:
-        current_app.logger.error(f"Delete church error: {str(e)}")
-        return {
-            'data': {
-                'code': 'DELETE_CHURCH_ERROR',
-                'message': 'Failed to remove church',
-                'details': None
-            }
-        }, 500
-
-
-# =============================================================================
-# CATEGORY ROUTES
-# =============================================================================
 
 @camp_bp.get('/<camp_id>/categories')
 @camp_bp.output(CategoryListResponseWrapperSchema)
@@ -3242,7 +3074,7 @@ def generate_camper_qr_code(registration_id):
 )
 def decode_qr_code(json_data):
     """Decode QR code data and return camper information"""
-    member_of = [camp.id for camp in camp_service.get_user_camps(str(get_current_user().id))]
+    member_of = [camp['id'] for camp in open_camps(get_current_user())]
     registration = camper_from_text(json_data['data']['qr_data'], member_of)
     if registration is None:
         raise NotFoundError('No camper in your camps matches that code')
@@ -3272,7 +3104,7 @@ def decode_qr_code(json_data):
 )
 def email_qr_code(json_data):
     """Send QR code email to a camper (queues async send)"""
-    member_of = [camp.id for camp in camp_service.get_user_camps(str(get_current_user().id))]
+    member_of = [camp['id'] for camp in open_camps(get_current_user())]
     registration = camper_from_text(json_data['camperCode'], member_of)
     if registration is None:
         raise NotFoundError('Registration not found')

@@ -1,3 +1,4 @@
+from flask import current_app
 from apiflask import Schema
 from marshmallow import EXCLUDE, fields, validate
 from datetime import datetime, date
@@ -12,28 +13,6 @@ class BaseResponseSchema(Schema):
     updated_at = fields.DateTime(dump_only=True)
 
 
-# User Schemas
-class UserRegistrationSchema(Schema):
-    """Schema for user registration"""
-    email = fields.Email(required=True)
-    password = fields.String(required=True, validate=validate.Length(min=8))
-    full_name = fields.String(required=True, validate=validate.Length(min=2))
-    role = fields.String(validate=validate.OneOf(['camp_manager', 'volunteer']))
-
-
-class UserLoginSchema(Schema):
-    """Schema for user login"""
-    email = fields.Email(required=True)
-    password = fields.String(required=True)
-
-
-class UserResponseSchema(BaseResponseSchema):
-    """Schema for user response"""
-    email = fields.Email()
-    full_name = fields.String()
-    role = fields.String()
-
-
 # Camp Schemas
 class CampCreateSchema(Schema):
     """Schema for creating a camp"""
@@ -45,6 +24,8 @@ class CampCreateSchema(Schema):
     capacity = fields.Integer(required=True, validate=validate.Range(min=1))
     description = fields.String(validate=validate.Length(max=1000))
     registration_deadline = fields.DateTime(required=True)
+    organisation_id = fields.String()
+    copy_from_camp_id = fields.String(allow_none=True)
     
     # @validates('end_date')
     # def validate_end_date(self, value):
@@ -96,29 +77,12 @@ class CampStatsSchema(Schema):
 
 
 # Church Schemas
-class ChurchCreateSchema(Schema):
-    """Schema for creating a church"""
-    name = fields.String(required=True, validate=validate.Length(min=2, max=255))
-    district = fields.String(validate=validate.Length(min=2, max=255))
-    area = fields.String(validate=validate.Length(min=2, max=255))
-    region = fields.String(required=False, allow_none=True)
-
-
-class ChurchUpdateSchema(Schema):
-    """Schema for updating a church"""
-    name = fields.String(validate=validate.Length(min=2, max=255))
-    district = fields.String(validate=validate.Length(min=2, max=255))
-    area = fields.String(validate=validate.Length(min=2, max=255))
-    region = fields.String(required=False, allow_none=True)
-
-
 class ChurchResponseSchema(BaseResponseSchema):
     """Schema for church response"""
     name = fields.String()
     district = fields.String()
     area = fields.String()
     region = fields.String()
-    camp_id = fields.String()
 
 
 # Category Schemas
@@ -229,8 +193,7 @@ class RegistrationLinkResponseSchema(BaseResponseSchema):
     form_description = fields.String(allow_none=True)
     
     def get_registration_url(self, obj):
-        # You'll need to configure this base URL
-        return f"https://localhost:5173/register/{obj['link_token']}"
+        return f"{current_app.config['FRONTEND_URL']}/register/{obj['link_token']}"
 
 
 # Registration Schemas
@@ -630,16 +593,6 @@ class ResponseWrapperSchema(Schema):
 
 
 # Specific Request Wrappers
-class UserRegistrationRequestSchema(Schema):
-    """Wrapper for user registration request"""
-    data = fields.Nested(UserRegistrationSchema, required=True)
-
-
-class UserLoginRequestSchema(Schema):
-    """Wrapper for user login request"""
-    data = fields.Nested(UserLoginSchema, required=True)
-
-
 class CampCreateRequestSchema(Schema):
     """Wrapper for camp creation request"""
     data = fields.Nested(CampCreateSchema, required=True)
@@ -648,21 +601,6 @@ class CampCreateRequestSchema(Schema):
 class CampUpdateRequestSchema(Schema):
     """Wrapper for camp update request"""
     data = fields.Nested(CampUpdateSchema, required=True)
-
-
-class ChurchCreateRequestSchema(Schema):
-    """Wrapper for church creation request"""
-    data = fields.Nested(ChurchCreateSchema, required=True)
-
-
-class ChurchCreateMultipleRequestSchema(Schema):
-    """Wrapper for multiple church creation request"""
-    data = fields.List(fields.Nested(ChurchCreateSchema, required=True))
-
-
-class ChurchUpdateRequestSchema(Schema):
-    """Wrapper for church update request"""
-    data = fields.Nested(ChurchUpdateSchema, required=True)
 
 
 class CategoryCreateRequestSchema(Schema):
@@ -732,11 +670,6 @@ class BulkFoodAllocationRequestSchema(Schema):
 
 
 # Specific Response Wrappers
-class UserResponseWrapperSchema(Schema):
-    """Wrapper for user response"""
-    data = fields.Nested(UserResponseSchema, required=True)
-
-
 class CampResponseWrapperSchema(Schema):
     """Wrapper for camp response"""
     data = fields.Nested(CampResponseSchema, required=True)

@@ -290,13 +290,6 @@ def register_error_handlers(app):
 def register_cli_commands(app):
     """Register CLI commands for the application"""
     
-    @app.cli.command('release-check')
-    def release_check():
-        """List totals, accounts without a camp, and double-counted overpayments. Read only."""
-        from .camp.release_check import report
-
-        print(report())
-
     @app.cli.command()
     def init_db():
         """Initialize the database"""
@@ -320,32 +313,21 @@ def register_cli_commands(app):
         print("Database reset successfully!")
     
     @app.cli.command()
-    def create_admin():
-        """Create an admin user"""
-        from .user.models import User
-        from flask_bcrypt import generate_password_hash
-        
-        email = input("Admin email: ")
-        password = input("Admin password: ")
-        full_name = input("Admin full name: ")
-        
-        # Check if user already exists
-        if User.query.filter_by(email=email).first():
-            print("User with this email already exists!")
-            return
-        
-        admin_user = User(
-            email=email,
-            full_name=full_name,
-            role='camp_manager'
-        )
-        admin_user.set_password(password)
-        
-        db.session.add(admin_user)
-        db.session.commit()
-        
-        print(f"Admin user created successfully: {email}")
-    
+    def create_organisation():
+        """Create an organisation and its first manager, who signs in with a code"""
+        from .organisation.models import Organisation
+        from .organisation.team import add_person
+
+        organisation = Organisation(name=input("Organisation name: ").strip())
+        db.session.add(organisation)
+        db.session.flush()
+        manager = add_person(organisation, {
+            'job': 'manager',
+            'full_name': input("Manager's full name: "),
+            'contact': input("Manager's phone or email: "),
+        })
+        print(f"{manager['full_name']} now manages {organisation.name}")
+
     @app.cli.command()
     def test_db():
         """Test database connection"""

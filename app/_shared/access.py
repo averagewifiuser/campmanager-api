@@ -7,25 +7,27 @@ new route fails closed. ``tests/test_access.py`` also fails when a rule is missi
 """
 
 from dataclasses import dataclass
+from datetime import timezone
 from typing import Optional, Tuple, Type
 
 from flask import current_app, g, request
 from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 
 from app.camp import models as camp_models
+from app.organisation.access import has_ended, managed_organisations, membership_of
+from app.organisation.jobs import PAGE_PERMISSIONS, pages_for
+from app.organisation.models import Organisation
 from app.user.models import User
 
 from .api_errors import AuthenticationError, AuthorizationError, NotFoundError
 
 CAMPER_TOKEN = 'camper'
-MANAGER_ROLE = 'camp_manager'
 
 # Route parameters that name a record, and the model each one belongs to.
 RECORD_MODELS = {
     'registration_id': camp_models.Registration,
     'link_id': camp_models.RegistrationLink,
     'field_id': camp_models.CustomField,
-    'church_id': camp_models.Church,
     'category_id': camp_models.Category,
     'financial_id': camp_models.Financial,
     'payment_id': camp_models.Payment,
@@ -53,6 +55,8 @@ ANY_MANAGER = Rule('signed_in', managers_only=True)
 OWN_RECORD = Rule('camper')
 MEMBER = Rule('camp')
 MANAGER = Rule('camp', managers_only=True)
+ORGANISATION_MANAGER = Rule('organisation', managers_only=True)
+ORGANISATION_MEMBER = Rule('organisation')
 
 
 def allow(*permissions: str, allocation_model: Optional[Type] = None) -> Rule:
@@ -70,7 +74,7 @@ def _food_allocation(*permissions: str) -> Rule:
 
 # Pages that must look campers up to do their job.
 CAMPER_READERS = (
-    'registrations', 'payments', 'pledges', 'purchases', 'room_allocations', 'food_allocations',
+    'registrations', 'check_in', 'payments', 'pledges', 'purchases', 'room_allocations', 'food_allocations',
 )
 
 ACCESS_RULES = {
@@ -80,11 +84,32 @@ ACCESS_RULES = {
     # Accounts
     'user.login': PUBLIC,
     'user.refresh': PUBLIC,  # checks its own refresh token
-    'user.register': ANY_MANAGER,
+    'user.request_code': PUBLIC,
+    'user.verify_code': PUBLIC,
     'user.logout': SIGNED_IN,
     'user.get_current_user': SIGNED_IN,
     'user.update_current_user': SIGNED_IN,
     'user.change_password': SIGNED_IN,
+
+    # Organisations
+    'organisation.get_logo': PUBLIC,
+    'organisation.get_organisation': ORGANISATION_MEMBER,
+    'organisation.edit_organisation': ORGANISATION_MANAGER,
+    'organisation.set_logo': ORGANISATION_MANAGER,
+    'organisation.remove_logo': ORGANISATION_MANAGER,
+    'organisation.get_history': ORGANISATION_MANAGER,
+    'organisation.list_team': ORGANISATION_MANAGER,
+    'organisation.add_person': ORGANISATION_MANAGER,
+    'organisation.set_manager': ORGANISATION_MANAGER,
+    'organisation.remove_person': ORGANISATION_MANAGER,
+    'organisation.reset_sign_in': ORGANISATION_MANAGER,
+    'organisation.set_job': ORGANISATION_MANAGER,
+    'organisation.end_job': ORGANISATION_MANAGER,
+    'organisation.list_churches': ORGANISATION_MANAGER,
+    'organisation.add_church': ORGANISATION_MANAGER,
+    'organisation.import_churches': ORGANISATION_MANAGER,
+    'organisation.edit_church': ORGANISATION_MANAGER,
+    'organisation.delete_church': ORGANISATION_MANAGER,
 
     # Public sign-up, then the camper's own record
     'public.get_registration_form_by_token': PUBLIC,
@@ -107,10 +132,6 @@ ACCESS_RULES = {
     'camp.delete_camp': MANAGER,
     'camp.get_camp_stats': MEMBER,
     'camp.get_churches': MEMBER,
-    'camp.create_church': MANAGER,
-    'camp.create_churches': MANAGER,
-    'camp.update_church': MANAGER,
-    'camp.delete_church': MANAGER,
     'camp.get_categories': MEMBER,
     'camp.create_category': MANAGER,
     'camp.update_category': MANAGER,
@@ -131,7 +152,7 @@ ACCESS_RULES = {
     'camp.get_registration': allow(*CAMPER_READERS),
     'camp.update_registration': allow('registrations'),
     'camp.cancel_registration': allow('registrations'),
-    'camp.update_checkin_status': allow('registrations'),
+    'camp.update_checkin_status': allow('registrations', 'check_in'),
     'camp.update_payment_status': allow('payments'),
     'camp.generate_camper_qr_code': allow('registrations'),
     # These two name the camper in the body, so the view calls require_camp_access itself.
@@ -224,17 +245,17 @@ class Grant:
         return not rule.permissions or bool(self.permissions & set(rule.permissions))
 
 
-def camp_grant(user: User, camp_id: str) -> Optional[Grant]:
+def camp_grant(user: User, camp: camp_models.Camp) -> Optional[Grant]:
     """This person's access to this camp, or None when they do not belong to it."""
-    membership = camp_models.CampWorker.query.filter_by(
-        user_id=user.id, camp_id=camp_id
-    ).first()
-    if membership is None:
+    membership = membership_of(user, camp.organisation_id)
+    if membership and membership.is_manager:
+        return Grant(is_manager=True, permissions=frozenset(PAGE_PERMISSIONS))
+    worker = camp_models.CampWorker.query.filter_by(user_id=user.id, camp_id=camp.id).first()
+    if worker is None:
         return None
-    return Grant(
-        is_manager=user.role == MANAGER_ROLE,
-        permissions=frozenset(user.permissions or []),
-    )
+    if has_ended(worker):
+        raise AuthorizationError('Your access to this camp has ended. A manager can give you more time.')
+    return Grant(is_manager=False, permissions=frozenset(pages_for(worker.job, worker.permissions)))
 
 
 def require_camp_access(camp_id: str, rule: Rule, hidden: bool = True) -> Grant:
@@ -244,7 +265,8 @@ def require_camp_access(camp_id: str, rule: Rule, hidden: bool = True) -> Grant:
     ``hidden`` answers "not found" to people outside the camp, so a guessed record ID
     does not reveal that the record exists.
     """
-    grant = camp_grant(g.current_user, camp_id)
+    camp = camp_models.Camp.query.filter_by(id=camp_id).first()
+    grant = camp_grant(g.current_user, camp) if camp else None
     if grant is None:
         if hidden:
             raise NotFoundError()
@@ -276,20 +298,43 @@ def enforce_access() -> None:
     _sign_in()
     if rule.kind == 'signed_in':
         _require_manager_account(rule)
-        return
-    _require_route_camp(rule)
+    elif rule.kind == 'organisation':
+        _require_organisation(rule)
+    else:
+        _require_route_camp(rule)
 
 
-def _sign_in() -> None:
-    """Load the staff member named by the token."""
-    verify_jwt_in_request()
+def signed_in_user() -> User:
+    """The staff member named by the current token, unless a manager has ended their session."""
     user = None
     if get_jwt().get('kind') != CAMPER_TOKEN:
         user = User.query.filter_by(id=get_jwt_identity()).first()
-    if user is None:
+    if user is None or _was_signed_out(user):
         raise AuthenticationError('Sign in again to continue')
-    g.current_user = user
-    g.current_user_id = str(user.id)
+    return user
+
+
+def _was_signed_out(user: User) -> bool:
+    if user.sessions_valid_from is None:
+        return False
+    valid_from = user.sessions_valid_from.replace(tzinfo=timezone.utc)
+    return get_jwt()['iat'] < int(valid_from.timestamp())
+
+
+def _sign_in() -> None:
+    verify_jwt_in_request()
+    g.current_user = signed_in_user()
+    g.current_user_id = str(g.current_user.id)
+
+
+def _require_organisation(rule: Rule) -> None:
+    organisation = Organisation.query.filter_by(id=request.view_args['organisation_id']).first()
+    membership = membership_of(g.current_user, organisation.id) if organisation else None
+    if membership is None:
+        raise NotFoundError('Organisation not found')
+    if rule.managers_only and not membership.is_manager:
+        raise AuthorizationError('Only a manager can do this')
+    g.organisation = organisation
 
 
 def _require_own_record() -> None:
@@ -302,8 +347,8 @@ def _require_own_record() -> None:
 
 
 def _require_manager_account(rule: Rule) -> None:
-    if rule.managers_only and g.current_user.role != MANAGER_ROLE:
-        raise AuthorizationError('Only a camp manager can do this')
+    if rule.managers_only and not managed_organisations(g.current_user):
+        raise AuthorizationError('Only a manager can do this')
 
 
 def _require_route_camp(rule: Rule) -> None:

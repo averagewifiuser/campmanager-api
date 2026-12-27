@@ -4,19 +4,13 @@ from app._shared.blueprint import Blueprint
 from flask import render_template
 
 from app._shared.api_errors import NotFoundError, ValidationError
+from app._shared.one_time_code import CODE_MINUTES
 from app.extensions import limiter
-from app.integrations.mailer import mailer
+from app.integrations.messages import send_email, send_text
 from app.integrations.qr_service import qr_service
-from app.integrations.sms import sms
-from app.integrations.threading_utils import (
-    send_email_threaded,
-    send_sms_threaded,
-    threaded_service,
-)
 
 from .camper_schemas import CamperUpdateRequestSchema, CodeRequestSchema, CodeVerifySchema
 from .camper_session import (
-    CODE_LIFETIME,
     SESSION_LENGTH,
     camper_token,
     camper_view,
@@ -31,7 +25,6 @@ camper_bp = Blueprint('camper', __name__, url_prefix='/register')
 registration_service = RegistrationService()
 
 CODE_LIMIT = '10 per minute'
-CODE_MINUTES = int(CODE_LIFETIME.total_seconds() // 60)
 CODE_SENT_MESSAGE = (
     'If that camper code is right, we have sent a code to the phone and email on the registration.'
 )
@@ -110,19 +103,14 @@ def _own(registration_id: str) -> Registration:
 
 def _send_code(registration: Registration, code: str) -> None:
     camp = registration.camp
-    if registration.phone_number:
-        text = (
-            f'Your code for {camp.name} is {code}. It works once, for {CODE_MINUTES} minutes. '
-            'Do not share it.'
-        )
-        threaded_service.execute_in_thread(send_sms_threaded, sms, registration.phone_number, text)
+    send_text(camp.organisation, registration.phone_number, (
+        f'Your code for {camp.name} is {code}. It works once, for {CODE_MINUTES} minutes. '
+        'Do not share it.'
+    ))
     if registration.email:
         otp_data = {
             'otp_code': code,
             'camper_name': f'{registration.surname} {registration.last_name}',
         }
         body = render_template('otp-verification.html', otp_data=otp_data, camp=camp)
-        threaded_service.execute_in_thread(
-            send_email_threaded, mailer, [registration.email],
-            f'Your code for {camp.name}', body, None, True,
-        )
+        send_email(registration.email, f'Your code for {camp.name}', body, is_html=True)

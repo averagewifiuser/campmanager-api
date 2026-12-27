@@ -22,6 +22,7 @@ from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.organisation.churches import list_churches
 
 from .models import (
     Camp,
@@ -116,7 +117,7 @@ class ReportService:
 
             registrations = Registration.query.filter_by(camp_id=camp_id).all()
             payments = Payment.query.filter_by(camp_id=camp_id, is_void=False).all()
-            churches = Church.query.filter_by(camp_id=camp_id).all()
+            churches = list_churches(camp.organisation_id)
             categories = Category.query.filter_by(camp_id=camp_id).all()
             links = RegistrationLink.query.filter_by(camp_id=camp_id).all()
             custom_fields = CustomField.query.filter_by(camp_id=camp_id).order_by(

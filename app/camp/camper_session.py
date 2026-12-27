@@ -5,27 +5,17 @@ A camper has no password. They type their camper code, we text a one-time code t
 already on their registration, and the right answer opens that one registration.
 """
 
-import hashlib
-import hmac
-import secrets
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from typing import Any, Dict, Optional, Tuple
 
-from flask import current_app
 from flask_jwt_extended import create_access_token
 
 from app._shared.access import CAMPER_TOKEN
-from app.extensions import db
+from app._shared.one_time_code import issue_code, use_code
 
 from .models import Camp, Registration
 
-CODE_DIGITS = 6
-CODE_LIFETIME = timedelta(minutes=10)
-RESEND_WAIT = timedelta(seconds=60)
-MAX_WRONG_TRIES = 5
 SESSION_LENGTH = timedelta(hours=2)
-
-WRONG_CODE_MESSAGE = 'That code is wrong or has expired. Ask for a new one.'
 
 
 def find_by_camper_code(camper_code: str, camp_id: Optional[str] = None) -> Optional[Registration]:
@@ -51,36 +41,13 @@ def find_by_camper_code(camper_code: str, camp_id: Optional[str] = None) -> Opti
 def start_code(camper_code: str, camp_id: Optional[str] = None) -> Optional[Tuple[Registration, str]]:
     """Make a new one-time code. None when nothing should be sent."""
     registration = find_by_camper_code(camper_code, camp_id)
-    now = _now()
-    if registration is None or _sent_recently(registration, now):
-        return None
-    code = ''.join(secrets.choice('0123456789') for _ in range(CODE_DIGITS))
-    registration.otp_hash = _hash(registration.id, code)
-    registration.otp_sent_at = now
-    registration.otp_expires_at = now + CODE_LIFETIME
-    registration.otp_attempts = 0
-    db.session.commit()
-    return registration, code
+    code = issue_code(registration) if registration else None
+    return (registration, code) if code else None
 
 
 def check_code(camper_code: str, code: str, camp_id: Optional[str] = None) -> Registration:
     """Return the camper's registration for a right code; raise ValueError otherwise."""
-    found = find_by_camper_code(camper_code, camp_id)
-    if found is None:
-        raise ValueError(WRONG_CODE_MESSAGE)
-    # Lock the row so parallel guesses cannot share one try.
-    registration = Registration.query.filter_by(id=found.id).populate_existing().with_for_update().one()
-    if not _code_is_live(registration):
-        db.session.rollback()
-        raise ValueError(WRONG_CODE_MESSAGE)
-    if not hmac.compare_digest(registration.otp_hash, _hash(registration.id, code.strip())):
-        registration.otp_attempts += 1
-        db.session.commit()
-        raise ValueError(WRONG_CODE_MESSAGE)
-    registration.otp_hash = None
-    registration.otp_expires_at = None
-    db.session.commit()
-    return registration
+    return use_code(find_by_camper_code(camper_code, camp_id), code)
 
 
 def camper_token(registration: Registration) -> str:
@@ -102,6 +69,7 @@ def camper_view(registration: Registration) -> Dict[str, Any]:
     record['camp'] = {
         'id': camp.id,
         'name': camp.name,
+        'organisation': camp.organisation.brand(),
         'location': camp.location,
         'start_date': camp.start_date.isoformat(),
         'end_date': camp.end_date.isoformat(),
@@ -117,25 +85,3 @@ def _payment_view(payment) -> Dict[str, Any]:
         'payment_channel': payment.payment_channel,
         'payment_reference': payment.payment_reference,
     }
-
-
-def _code_is_live(registration: Registration) -> bool:
-    return bool(
-        registration.otp_hash
-        and registration.otp_expires_at > _now()
-        and registration.otp_attempts < MAX_WRONG_TRIES
-    )
-
-
-def _sent_recently(registration: Registration, now: datetime) -> bool:
-    return bool(registration.otp_sent_at and now - registration.otp_sent_at < RESEND_WAIT)
-
-
-def _hash(registration_id: str, code: str) -> str:
-    key = current_app.config['SECRET_KEY'].encode()
-    return hmac.new(key, f'{registration_id}:{code}'.encode(), hashlib.sha256).hexdigest()
-
-
-def _now() -> datetime:
-    """UTC without a zone, the way these columns are stored."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)

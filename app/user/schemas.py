@@ -1,52 +1,38 @@
 from apiflask import Schema
 from marshmallow import fields, validate
-from app._shared.schemas import BaseResponseSchema
+
+CONTACT = validate.Length(min=5, max=255)
 
 
-# User Schemas
-class UserRegistrationSchema(Schema):
-    """Schema for user registration"""
-    email = fields.Email(required=True)
-    password = fields.String(required=True, validate=validate.Length(min=8))
-    full_name = fields.String(required=True, validate=validate.Length(min=2))
-    role = fields.String(validate=validate.OneOf(['camp_manager', 'volunteer']))
-    camp_id = fields.String(required=True)
-    permissions = fields.List(fields.String(), required=False, allow_none=True)
-
-
-class UserLoginSchema(Schema):
-    """Schema for user login"""
+class LoginSchema(Schema):
     email = fields.Email(required=True)
     password = fields.String(required=True)
 
 
-class UserResponseSchema(BaseResponseSchema):
-    """Schema for user response"""
-    email = fields.Email()
-    full_name = fields.String()
-    role = fields.String()
-    page_permissions = fields.List(fields.String())
+class LoginRequestSchema(Schema):
+    data = fields.Nested(LoginSchema, required=True)
 
 
-# Specific Request Wrappers
-class UserRegistrationRequestSchema(Schema):
-    """Wrapper for user registration request"""
-    data = fields.Nested(UserRegistrationSchema, required=True)
+class SignInCodeSchema(Schema):
+    contact = fields.String(required=True, validate=CONTACT, metadata={'description': 'Phone or email'})
 
 
-class UserLoginRequestSchema(Schema):
-    """Wrapper for user login request"""
-    data = fields.Nested(UserLoginSchema, required=True)
+class SignInCodeRequestSchema(Schema):
+    data = fields.Nested(SignInCodeSchema, required=True)
 
 
-class UserResponseWrapperSchema(Schema):
-    """Wrapper for user response"""
-    data = fields.Nested(UserResponseSchema, required=True)
+class SignInCodeCheckSchema(SignInCodeSchema):
+    code = fields.String(required=True, validate=validate.Length(min=1, max=12))
+
+
+class SignInCodeCheckRequestSchema(Schema):
+    data = fields.Nested(SignInCodeCheckSchema, required=True)
 
 
 class ProfileUpdateSchema(Schema):
-    """What a person may change about themselves. Their role is not on this list."""
-    email = fields.Email()
+    """What a person may change about themselves. Their access is not on this list."""
+    email = fields.Email(allow_none=True)
+    phone = fields.String(allow_none=True)
     full_name = fields.String(validate=validate.Length(min=2, max=255))
 
 
@@ -55,7 +41,7 @@ class ProfileUpdateRequestSchema(Schema):
 
 
 class PasswordChangeSchema(Schema):
-    current_password = fields.String(required=True)
+    current_password = fields.String(allow_none=True)
     new_password = fields.String(required=True, validate=validate.Length(min=8))
 
 

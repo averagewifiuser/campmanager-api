@@ -17,6 +17,7 @@ class AuditEntry(BaseModel):
     __tablename__ = 'audit_entries'
 
     camp_id = db.Column(String(36), db.ForeignKey('camps.id', ondelete='SET NULL'), index=True)
+    organisation_id = db.Column(String(36), db.ForeignKey('organisations.id'))
     user_id = db.Column(String(36), db.ForeignKey('users.id'))
     action = db.Column(String(50), nullable=False)
     subject_type = db.Column(String(50), nullable=False)
@@ -48,11 +49,13 @@ def record_change(
     reason: Optional[str] = None,
     before: Optional[Dict[str, Any]] = None,
     after: Optional[Dict[str, Any]] = None,
+    organisation_id: Optional[str] = None,
 ) -> None:
     """Add an entry to the current transaction, so it is saved only if the change is."""
     user = getattr(g, 'current_user', None)
     db.session.add(AuditEntry(
         camp_id=camp_id or getattr(subject, 'camp_id', None),
+        organisation_id=organisation_id,
         user_id=user.id if user else None,
         action=action,
         subject_type=type(subject).__name__,
@@ -65,7 +68,16 @@ def record_change(
 
 def camp_history(camp_id: str) -> List[Dict[str, Any]]:
     """The latest changes in a camp, newest first."""
-    entries = AuditEntry.query.filter_by(camp_id=camp_id).order_by(
+    return _latest(camp_id=camp_id)
+
+
+def organisation_history(organisation_id: str) -> List[Dict[str, Any]]:
+    """The latest changes to settings, people and churches, newest first."""
+    return _latest(organisation_id=organisation_id)
+
+
+def _latest(**where: str) -> List[Dict[str, Any]]:
+    entries = AuditEntry.query.filter_by(**where).order_by(
         AuditEntry.created_at.desc()
     ).limit(RECENT_LIMIT)
     return [entry.to_dict() for entry in entries]

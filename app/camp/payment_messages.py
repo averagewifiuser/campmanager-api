@@ -5,13 +5,8 @@ from typing import Tuple
 from flask import current_app
 
 from app.integrations.mailer import mailer
+from app.integrations.messages import send_email, send_text
 from app.integrations.qr_service import qr_service
-from app.integrations.sms import sms
-from app.integrations.threading_utils import (
-    send_email_threaded,
-    send_sms_threaded,
-    threaded_service,
-)
 
 from .models import Registration
 
@@ -23,15 +18,10 @@ def notify_payment(camper: Registration, amount: float) -> None:
     """Tell a camper their payment arrived. A failed message never undoes the payment."""
     try:
         balance = camper.get_outstanding_balance()
-        if camper.phone_number:
-            threaded_service.execute_in_thread(
-                send_sms_threaded, sms, camper.phone_number, _text(camper, amount, balance)
-            )
+        send_text(camper.camp.organisation, camper.phone_number, _text(camper, amount, balance))
         if camper.email:
             subject, body, is_html = _email(camper, amount, balance)
-            threaded_service.execute_in_thread(
-                send_email_threaded, mailer, [camper.email], subject, body, None, is_html
-            )
+            send_email(camper.email, subject, body, is_html)
     except Exception as error:
         current_app.logger.error(f"Payment message failed for registration {camper.id}: {error}")
 

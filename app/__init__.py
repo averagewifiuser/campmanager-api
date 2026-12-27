@@ -134,6 +134,10 @@ def register_blueprints(app: APIFlask):
     from .user.routes import user_bp
     app.register_blueprint(user_bp)
     
+    # Organisations: settings, team and churches
+    from .organisation.routes import organisation_bp
+    app.register_blueprint(organisation_bp)
+
     # Camp management routes
     from .camp.routes import camp_bp
     app.register_blueprint(camp_bp)

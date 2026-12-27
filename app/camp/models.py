@@ -4,6 +4,7 @@ from sqlalchemy import Text, JSON, String, UniqueConstraint, func
 
 from app.extensions import db
 from app._shared.models import BaseModel
+from app._shared.one_time_code import HasOneTimeCode
 
 registration_payments = db.Table('registration_payments',
     db.Column('registration_id', String(36), db.ForeignKey('registrations.id'), primary_key=True),
@@ -25,9 +26,10 @@ class Camp(BaseModel):
     description = db.Column(Text)
     registration_deadline = db.Column(db.DateTime, nullable=False)
     is_active = db.Column(db.Boolean, default=True, nullable=False, server_default='1')
+    organisation_id = db.Column(String(36), db.ForeignKey('organisations.id'), nullable=False, index=True)
         
     # Relationships
-    churches = db.relationship('Church', backref='camp', lazy=True, cascade='all, delete-orphan')
+    organisation = db.relationship('Organisation', back_populates='camps')
     categories = db.relationship('Category', backref='camp', lazy=True, cascade='all, delete-orphan')
     custom_fields = db.relationship('CustomField', backref='camp', lazy=True, cascade='all, delete-orphan')
     registrations = db.relationship('Registration', backref='camp', lazy=True, cascade='all, delete-orphan')
@@ -51,7 +53,7 @@ class Camp(BaseModel):
             'description': self.description,
             'registration_deadline': self.registration_deadline,
             'is_active': self.is_active,
-            'churches': [church.to_dict(for_api=for_api) for church in self.churches],
+            'organisation_id': self.organisation_id,
             'categories': [category.to_dict(for_api=for_api) for category in self.categories],
             'custom_fields': [custom_field.to_dict(for_api=for_api) for custom_field in self.custom_fields]
         }
@@ -63,21 +65,15 @@ class CampWorker(BaseModel):
     
     user_id = db.Column(String(36), db.ForeignKey('users.id'), nullable=False)
     camp_id = db.Column(String(36), db.ForeignKey('camps.id'), nullable=False)
+    # No longer read: memberships say who manages. Kept so an older release can still run.
     role = db.Column(db.Enum('camp_manager', 'volunteer', name='user_roles'), nullable=False)
+    job = db.Column(String(20))
+    permissions = db.Column(JSON)  # The pages for someone without a named job
+    access_ends = db.Column(db.Date)  # Empty means the day the camp ends
     
     # Relationships
     user = db.relationship('User', backref='camp_workers', lazy=True)
     camp = db.relationship('Camp', backref='camp_workers', lazy=True)
-
-    def to_dict(self, for_api=False):
-        return {
-            'id': self.id,
-            'user_id': self.user_id,
-            'camp_id': self.camp_id,
-            'role': self.role,
-            'user': self.user.to_dict(for_api=for_api),
-            'camp': self.camp.to_dict(for_api=for_api)
-        }
 
 
 class Church(BaseModel):
@@ -88,10 +84,16 @@ class Church(BaseModel):
     district = db.Column(db.String(255), nullable=True)
     area = db.Column(db.String(255), nullable=True)
     region = db.Column(db.String(255), nullable=True)
-    camp_id = db.Column(String(36), db.ForeignKey('camps.id'), nullable=False)
+    # The camp it was first added for. Every camp in the organisation can use it now.
+    camp_id = db.Column(String(36), db.ForeignKey('camps.id'))
+    organisation_id = db.Column(String(36), db.ForeignKey('organisations.id'), nullable=False, index=True)
+    # Set on a copy whose campers were moved to the church it repeats
+    merged_into_id = db.Column(String(36), db.ForeignKey('churches.id'))
     
     # Relationships
-    registrations = db.relationship('Registration', backref='church', lazy=True)
+    registrations = db.relationship(
+        'Registration', backref='church', lazy=True, foreign_keys='Registration.church_id'
+    )
 
     __table_args__ = (
         UniqueConstraint('name', 'district', 'area', 'camp_id', name='church_name_district_area_camp_id_unique'),
@@ -103,7 +105,6 @@ class Church(BaseModel):
             'name': self.name,
             'district': self.district,
             'area': self.area,
-            'camp_id': self.camp_id,
             'region': self.region
         }
 
@@ -222,7 +223,7 @@ def price_for(camp, category) -> Decimal:
     return max(fee, Decimal('0')).quantize(Decimal('0.01'))
 
 
-class Registration(BaseModel):
+class Registration(HasOneTimeCode, BaseModel):
     """Registration model"""
     __tablename__ = 'registrations'
     
@@ -247,11 +248,8 @@ class Registration(BaseModel):
     registration_date = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
     otp_code = db.Column(db.String(6), nullable=True, default=None)
     otp_requested = db.Column(db.Boolean, default=False, nullable=False)
-    # The two columns above are no longer used; codes are now stored hashed, below.
-    otp_hash = db.Column(db.String(64))
-    otp_sent_at = db.Column(db.DateTime)
-    otp_expires_at = db.Column(db.DateTime)
-    otp_attempts = db.Column(db.Integer, default=0, nullable=False, server_default='0')
+    # The two columns above are no longer used; codes are now stored hashed.
+    previous_church_id = db.Column(String(36), db.ForeignKey('churches.id'))
     
     # Relationships
     payments = db.relationship(
