@@ -1,6 +1,7 @@
 """Who can reach what. Every route is tried by the wrong people."""
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,7 @@ from app.camp.camper_session import camper_token
 from app.organisation.jobs import PAGE_PERMISSIONS
 
 FRAMEWORK = ('static', 'openapi')
+API_GUIDE = Path(__file__).parent.parent / 'API_DOCUMENTATION.md'
 
 
 def app_routes(app):
@@ -70,6 +72,12 @@ def test_every_route_has_a_rule_and_every_rule_a_route(app):
     endpoints = {rule.endpoint for rule in app_routes(app)}
     assert endpoints - set(ACCESS_RULES) == set(), 'routes anyone could have left open'
     assert set(ACCESS_RULES) - endpoints == set(), 'rules for routes that no longer exist'
+
+
+def test_the_api_guide_lists_every_route_and_no_others(app):
+    served = {f'{method} {route.rule}' for route in app_routes(app) for method in route.methods - {'HEAD', 'OPTIONS'}}
+    listed = set(re.findall(r'^\| `([A-Z]+ [^`]+)` \|', API_GUIDE.read_text(encoding='utf-8'), re.MULTILINE))
+    assert listed == served
 
 
 def test_every_permission_in_the_rules_is_one_a_person_can_hold():

@@ -15,7 +15,7 @@ Tests: `test_every_route_has_a_rule_and_every_rule_a_route`, `test_a_route_witho
 
 ## 2. A camper's record opens only to that camp's staff, or to the camper
 
-A camper proves who they are with their camper code and a one-time code sent to the phone they registered. The code lasts ten minutes, works once, and locks after five wrong tries. It opens one record for two hours.
+A camper proves who they are with their camper code and a one-time code sent to the phone and email on their registration. The code lasts ten minutes, works once, and locks after five wrong tries. It opens one record for two hours.
 
 Tests: `test_strangers_are_refused_on_every_protected_route`, `test_a_camper_opens_only_their_own_record`, `test_a_code_works_once`, `test_a_code_stops_working_after_ten_minutes`, `test_five_wrong_tries_lock_the_code`, `test_the_same_camper_code_in_two_camps_means_the_camp_that_is_still_on`, `test_a_camper_token_lasts_two_hours`, `test_set_up_answers_carry_no_camper_details`
 
